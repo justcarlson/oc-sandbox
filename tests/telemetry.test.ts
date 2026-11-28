@@ -126,7 +126,8 @@ describe("Prometheus textfile", () => {
     });
     expect(ok).toContain("sc_oc_sandbox_doctor_success 1");
     expect(ok).toContain("sc_oc_sandbox_doctor_bwrap_ok 1");
-    expect(ok).toContain("sc_oc_sandbox_collector_timestamp_seconds 10");
+    expect(ok).toContain("sc_oc_sandbox_doctor_timestamp_seconds 10");
+    expect(ok).not.toContain("collector");
     const failed = renderProm("doctor", {
       success: false,
       gauges: { doctor_bwrap_ok: 1 },
@@ -134,7 +135,7 @@ describe("Prometheus textfile", () => {
     });
     expect(failed).toContain("sc_oc_sandbox_doctor_success 0");
     expect(failed).not.toContain("doctor_bwrap_ok");
-    expect(failed).toContain("sc_oc_sandbox_collector_timestamp_seconds");
+    expect(failed).toContain("sc_oc_sandbox_doctor_timestamp_seconds");
   });
 
   it("skips invalid metric names", () => {

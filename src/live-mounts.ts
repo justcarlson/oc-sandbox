@@ -76,6 +76,27 @@ const enter = (ns: MountNamespace, script: string, args: ReadonlyArray<string>) 
       ]
     : ["podman", "unshare", "sh", "-c", script, "sh", ...args];
 
+/**
+ * `mount --move` fails with EINVAL when the moved mount sits under a shared parent, and the
+ * staging directory's parent can be shared (for example `/run/user/<uid>` on Ubuntu). So the
+ * staging directory ($4) is first made a private mount of its own.
+ */
+export const RO_SCRIPT =
+  'set -e; mountpoint -q "$4" || { mount --bind "$4" "$4"; mount --make-private "$4"; }; ' +
+  'mount --bind "$1" "$3"; mount -o remount,bind,ro "$3"; mount --move "$3" "$2"';
+const RW_SCRIPT = 'set -e; mount --bind "$1" "$2"';
+
+/** Remove an empty mount point; never throws, so cleanup cannot turn an error into a defect. */
+export const removeMountPoint = (path: string, isDir: boolean) => {
+  try {
+    if (isDir) rmdirSync(path);
+    else rmSync(path, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export type LiveMount = {
@@ -91,7 +112,7 @@ export const mount = (
   hostPath: string,
   name: string,
   mode: "ro" | "rw",
-  options: { readonly home?: string } = {},
+  options: { readonly home?: string; readonly stageDir?: string } = {},
 ) =>
   Effect.gen(function* () {
     if (!NAME.test(name)) return yield* new MountError({ reason: "bad_name", detail: name });
@@ -106,30 +127,25 @@ export const mount = (
     if (isDir) mkdirSync(target, { mode: 0o755 });
     else writeFileSync(target, "", { mode: 0o644 });
     // Remount flags do not propagate to slave copies, so a read-only mount must already be
-    // read-only when it attaches under `live`: bind it at a private staging point, remount it
-    // read-only there, then move it into place.
-    const stage = join(dirname(live), ".stage", name);
+    // read-only when it attaches under `live`: bind it at a staging point, remount it read-only
+    // there, then move it into place.
+    const stageDir = options.stageDir ?? join(dirname(live), ".stage");
+    const stage = join(stageDir, name);
     if (mode === "ro") {
-      mkdirSync(dirname(stage), { recursive: true, mode: 0o700 });
+      mkdirSync(stageDir, { recursive: true, mode: 0o700 });
       if (isDir) mkdirSync(stage, { recursive: true, mode: 0o755 });
       else writeFileSync(stage, "", { mode: 0o644 });
     }
-    const script =
-      mode === "ro"
-        ? 'set -e; mount --bind "$1" "$3"; mount -o remount,bind,ro "$3"; mount --move "$3" "$2"'
-        : 'set -e; mount --bind "$1" "$2"';
-    const cleanupStage = () => {
-      if (mode !== "ro" || !existsSync(stage)) return;
-      if (isDir) rmdirSync(stage);
-      else rmSync(stage);
-    };
     yield* execOk(
-      enter(ns, script, mode === "ro" ? [source, target, stage] : [source, target]),
+      enter(
+        ns,
+        mode === "ro" ? RO_SCRIPT : RW_SCRIPT,
+        mode === "ro" ? [source, target, stage, stageDir] : [source, target],
+      ),
     ).pipe(
-      Effect.tap(() => Effect.sync(cleanupStage)),
+      Effect.ensuring(Effect.sync(() => mode === "ro" && removeMountPoint(stage, isDir))),
       Effect.mapError((e) => {
-        cleanupStage();
-        rmSync(target, { recursive: false, force: true });
+        removeMountPoint(target, isDir);
         return new MountError({ reason: "mount_failed", detail: e.stderr.trim() });
       }),
     );
@@ -146,9 +162,13 @@ export const umount = (ns: MountNamespace, live: string, name: string) =>
       Effect.mapError((e) => new MountError({ reason: "mount_failed", detail: e.stderr.trim() })),
     );
     yield* Effect.sync(() => {
-      const isDir = statSync(target).isDirectory();
-      if (isDir) rmdirSync(target);
-      else rmSync(target);
+      let isDir = true;
+      try {
+        isDir = statSync(target).isDirectory();
+      } catch {
+        return;
+      }
+      removeMountPoint(target, isDir);
     });
     return name;
   });

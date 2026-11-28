@@ -42,7 +42,7 @@ export const sandboxEnv = (input: RunnerInput): Record<string, string> => {
   const env: Record<string, string> = {
     HOME: input.home,
     USER: userInfo().username,
-    PATH: `${GUEST.bin}:/usr/local/bin:/usr/bin:/bin`,
+    PATH: `${GUEST.bin}:${GUEST.live}/bin:/usr/local/bin:/usr/bin:/bin`,
     LANG: "C.UTF-8",
     TERM: process.env["TERM"] ?? "xterm-256color",
     TMPDIR: "/tmp",
@@ -96,6 +96,7 @@ export const prepareRuntime = (input: RunnerInput) => {
     paths.sockDir,
     paths.guestDir,
     paths.live,
+    join(paths.live, "bin"),
     paths.out,
     join(paths.root, "etc"),
   ]) {

@@ -9,6 +9,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { Effect, Fiber, Schema } from "effect";
 
 import { call } from "../src/control";
+import { RO_SCRIPT } from "../src/live-mounts";
 import { SandboxSpec } from "../src/spec";
 import { up } from "../src/supervisor";
 
@@ -136,6 +137,74 @@ describe.skipIf(!userns)("bwrap sandbox", () => {
       "sandbox.grant:revoke",
       "sandbox.run:success",
     ]);
+  }, 60_000);
+
+  it("moves a read-only mount out of a staging dir whose parent is a shared mount", () => {
+    // Ubuntu's /run/user/<uid> is shared; `mount --move` refuses to move from under it.
+    const root = workdir();
+    for (const dir of ["src", "run/.stage/data", "run/live/data"])
+      mkdirSync(join(root, dir), { recursive: true });
+    writeFileSync(join(root, "src", "f"), "x\n");
+    const run = join(root, "run");
+    const result = Bun.spawnSync(
+      [
+        "unshare",
+        "-Ur",
+        "-m",
+        "--propagation",
+        "unchanged",
+        "sh",
+        "-c",
+        `mount --bind "$5" "$5"; mount --make-shared "$5"; ${RO_SCRIPT}; cat "$2/f"; ! touch "$2/w" 2>/dev/null`,
+        "sh",
+        join(root, "src"),
+        join(run, "live", "data"),
+        join(run, ".stage", "data"),
+        join(run, ".stage"),
+        run,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(result.stdout.toString()).toBe("x\n");
+  });
+
+  it("puts tool_bin grants on the guest PATH", async () => {
+    const ws = workdir();
+    const tool = join(workdir(), "hello-tool");
+    writeFileSync(tool, "#!/bin/sh\necho tool-ran\n", { mode: 0o755 });
+    const script = [
+      "i=0; while ! command -v hello-tool >/dev/null && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done",
+      "hello-tool > tool.txt 2>&1",
+      "command -v hello-tool > where.txt",
+    ].join("\n");
+    let hostSocket = "";
+    const ready = Promise.withResolvers<void>();
+    const fiber = Effect.runFork(
+      up({
+        spec: spec({ workspace: ws }),
+        baseDir: ws,
+        id: "it-tool",
+        command: ["sh", "-c", script],
+        eventsPath: join(ws, ".events"),
+        onReady: (record) => {
+          hostSocket = record.host_socket;
+          ready.resolve();
+        },
+      }),
+    );
+    void Effect.runPromise(Fiber.await(fiber)).then((exit) =>
+      ready.reject(new Error(`exited early: ${String(exit)}`)),
+    );
+    await ready.promise;
+    const grant = (await Effect.runPromise(
+      call(hostSocket, { method: "allow", params: { kind: "tool_bin", value: tool } }),
+    )) as { path: string };
+    expect(grant.path).toBe("/mnt/live/bin/hello-tool");
+    const exit = await Effect.runPromise(Fiber.await(fiber));
+    expect(exit._tag).toBe("Success");
+    expect(readFileSync(join(ws, "tool.txt"), "utf8").trim()).toBe("tool-ran");
+    expect(readFileSync(join(ws, "where.txt"), "utf8").trim()).toBe("/mnt/live/bin/hello-tool");
   }, 60_000);
 });
 

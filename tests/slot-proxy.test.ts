@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,8 @@ import {
   requestPath,
   rewriteMcpRegistration,
   serverName,
+  sessionPayload,
+  slotSpecPath,
   startSlotProxy,
   withKeepalive,
 } from "../src/slot-proxy";
@@ -156,6 +158,43 @@ describe("keepalive", () => {
   });
 });
 
+describe("session grants and fallback spec", () => {
+  it("shortens whole-server grants the same way as MCP paths", () => {
+    const long = `t3-code-${"x".repeat(80)}`;
+    expect(
+      sessionPayload({
+        title: "t",
+        permissions: [
+          { permission: "mcp", action: `${long}_*` },
+          { permission: "mcp", action: "search_docs" },
+          "odd",
+        ],
+      }),
+    ).toEqual({
+      title: "t",
+      permissions: [
+        { permission: "mcp", action: `${serverName(long)}_*` },
+        { permission: "mcp", action: "search_docs" },
+        "odd",
+      ],
+    });
+    expect(sessionPayload({ title: "t" })).toEqual({ title: "t" });
+  });
+
+  it("uses ./oc-sandbox.toml, then a readable OC_SANDBOX_DEFAULT_SPEC, then defaults", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "oc-sbx-slotspec-"));
+    const fallback = join(mkdtempSync(join(tmpdir(), "oc-sbx-slotspec-")), "default.toml");
+    expect(slotSpecPath(cwd, {})).toBeUndefined();
+    expect(slotSpecPath(cwd, { OC_SANDBOX_DEFAULT_SPEC: fallback })).toBeUndefined();
+    writeFileSync(fallback, 'name = "d"\n');
+    expect(slotSpecPath(cwd, { OC_SANDBOX_DEFAULT_SPEC: fallback })).toBe(fallback);
+    writeFileSync(join(cwd, "oc-sandbox.toml"), 'name = "local"\n');
+    expect(slotSpecPath(cwd, { OC_SANDBOX_DEFAULT_SPEC: fallback })).toBe(
+      join(cwd, "oc-sandbox.toml"),
+    );
+  });
+});
+
 describe("control socket", () => {
   it("round-trips a request and maps remote errors", async () => {
     const path = join(mkdtempSync(join(tmpdir(), "oc-sbx-ctl-")), "host.sock");
@@ -169,6 +208,20 @@ describe("control socket", () => {
       const error = await Effect.runPromise(Effect.flip(call(path, { method: "boom" })));
       expect(error.reason).toBe("remote");
       expect(error.detail).toBe("SupervisorError: denied:nope");
+    } finally {
+      server.stop();
+    }
+  });
+
+  it("still replies when the handler dies with a defect", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "oc-sbx-ctl-")), "host.sock");
+    const server = serveControl(path, () =>
+      Effect.die(Object.assign(new Error("EISDIR"), { code: "EISDIR" })),
+    );
+    try {
+      const error = await Effect.runPromise(Effect.flip(call(path, { method: "mount" })));
+      expect(error.reason).toBe("remote");
+      expect(error.detail).toContain("EISDIR");
     } finally {
       server.stop();
     }
@@ -286,5 +339,24 @@ describe("slot proxy", () => {
       config: { type: "remote", url: "http://127.0.0.1:18773/mcp", headers: {} },
     });
     expect((await put({ type: "local", command: ["sh"] })).status).toBe(501);
+  });
+
+  it("rewrites session grants only when t3_mcp is allowlist", async () => {
+    const long = `t3-code-${"y".repeat(80)}`;
+    const body = JSON.stringify({ permissions: [{ permission: "mcp", action: `${long}_*` }] });
+    const post = (base: string, auth: Record<string, string>) =>
+      fetch(`${base}/api/session/abc`, {
+        method: "PATCH",
+        headers: { ...auth, "content-type": "application/json" },
+        body,
+      });
+    const allow = setup("allowlist");
+    expect((await post(allow.base, allow.auth)).status).toBe(200);
+    expect(JSON.parse(allow.seen[0]?.body ?? "{}")).toEqual({
+      permissions: [{ permission: "mcp", action: `${serverName(long)}_*` }],
+    });
+    const none = setup("none");
+    await post(none.base, none.auth);
+    expect(none.seen[0]?.body).toBe(body);
   });
 });

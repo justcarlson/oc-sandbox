@@ -1,12 +1,21 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 import { Effect, Fiber, Schema } from "effect";
 
 import { call } from "./control";
 import { SlotLease } from "./spec";
-import { decodeSpec } from "./spec";
+import { decodeSpec, loadSpec } from "./spec";
 import { up } from "./supervisor";
 import { exec, isPidAlive, nowIso, stateHome, which } from "./util";
 
@@ -93,6 +102,44 @@ export const requestPath = (path: string) =>
     (_, prefix: string, name: string) =>
       `${prefix}${encodeURIComponent(serverName(decodeURIComponent(name)))}`,
   );
+
+/**
+ * T3 writes whole-server MCP grants (`<server>_*`) on session create and update. Shorten the
+ * server name the same way as `requestPath`, so the grant matches the registered server.
+ */
+export const sessionPayload = (payload: unknown): unknown => {
+  if (typeof payload !== "object" || payload === null) return payload;
+  const permissions = (payload as { permissions?: unknown }).permissions;
+  if (!Array.isArray(permissions)) return payload;
+  return {
+    ...payload,
+    permissions: permissions.map((rule: unknown) => {
+      if (typeof rule !== "object" || rule === null) return rule;
+      const action = (rule as { action?: unknown }).action;
+      if (typeof action !== "string" || !action.endsWith("_*")) return rule;
+      return { ...rule, action: `${serverName(action.slice(0, -2))}_*` };
+    }),
+  };
+};
+
+const SESSION_PATH = /^\/api\/session(?:\/[^/]+)?$/;
+
+const readable = (path: string) => {
+  try {
+    accessSync(path, fsConstants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** The spec a fallback slot sandbox uses: `./oc-sandbox.toml`, then `OC_SANDBOX_DEFAULT_SPEC`. */
+export const slotSpecPath = (cwd: string, env = process.env): string | undefined => {
+  const local = join(cwd, "oc-sandbox.toml");
+  if (readable(local)) return local;
+  const fallback = env["OC_SANDBOX_DEFAULT_SPEC"];
+  return fallback !== undefined && fallback !== "" && readable(fallback) ? fallback : undefined;
+};
 
 /** Validate T3's `serve` flags: exactly `--hostname=127.0.0.1 --port=<p>`. */
 export const parseServeFlags = (args: ReadonlyArray<string>) => {
@@ -296,6 +343,19 @@ export const startSlotProxy = (options: ProxyOptions) => {
       request.method === "GET" || request.method === "HEAD"
         ? undefined
         : await request.arrayBuffer();
+    if (
+      body !== undefined &&
+      options.target.t3Mcp === "allowlist" &&
+      SESSION_PATH.test(url.pathname) &&
+      /application\/json/i.test(request.headers.get("content-type") ?? "")
+    ) {
+      try {
+        const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
+        return forward(request, path, JSON.stringify(sessionPayload(parsed)));
+      } catch {
+        // Not JSON after all: forward it unchanged.
+      }
+    }
     return forward(request, path, body);
   };
 
@@ -356,12 +416,17 @@ export const slotServe = (
     let lease = readLease(slot);
     let fallback: Fiber.Fiber<unknown, unknown> | undefined;
     if (lease === undefined || !isPidAlive(lease.pid)) {
-      const spec = yield* decodeSpec({ name: slot, workspace: ".", t3_mcp: "none" });
+      const cwd = options.cwd ?? process.cwd();
+      const specPath = slotSpecPath(cwd);
+      const spec =
+        specPath === undefined
+          ? yield* decodeSpec({ name: slot, workspace: ".", t3_mcp: "none" })
+          : yield* loadSpec(specPath);
       const ready = Promise.withResolvers<SlotLease>();
       fallback = Effect.runFork(
         up({
           spec,
-          baseDir: options.cwd ?? process.cwd(),
+          baseDir: cwd,
           slot,
           onReady: (record) => {
             const next: SlotLease = {
@@ -370,7 +435,7 @@ export const slotServe = (
               pid: process.pid,
               control_socket: record.control_socket,
               host_socket: record.host_socket,
-              t3_mcp: "none",
+              t3_mcp: spec.t3_mcp,
               leased_at: nowIso(),
             };
             void Effect.runPromise(acquireLease(next)).then(ready.resolve, ready.reject);

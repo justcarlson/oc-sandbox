@@ -28,6 +28,7 @@ cd ~/projects/app
 oc-sandbox up --id demo            # start from ./oc-sandbox.toml, or defaults
 oc-sandbox mount demo ../docs --as docs --ttl 30m
 oc-sandbox allow demo egress registry.npmjs.org
+oc-sandbox allow demo tool_bin ~/bin/jq    # on the guest PATH as /mnt/live/bin/jq
 oc-sandbox grants demo
 oc-sandbox land demo               # fetch work into refs/sandbox/demo/*
 oc-sandbox down demo
@@ -84,7 +85,8 @@ Add `[image]` to build a rootless Podman image instead of using bwrap.
 
 `oc-sandbox slot-serve opencode-sbx-<N> serve --hostname=127.0.0.1 --port=<p>`
 acts as the `opencode` binary for a T3 provider slot. It takes an atomic
-lease on the slot, starts (or reuses) a sandbox, and proxies T3 to the
+lease on the slot, starts (or reuses) a sandbox from `./oc-sandbox.toml`, then
+`OC_SANDBOX_DEFAULT_SPEC`, then defaults, and proxies T3 to the
 sandbox OpenCode server with Basic auth (`OPENCODE_PASSWORD`), SSE keepalives
 every 15 s and MCP registration gated by `t3_mcp`.
 
@@ -94,7 +96,7 @@ Wide events (`sandbox.run`, `sandbox.grant`, `sandbox.land`, `sandbox.gc`)
 go to `$XDG_STATE_HOME/oc-sandbox/telemetry/events.jsonl` as compact,
 sorted-key JSON with fixed key sets. Paths and targets are SHA-256 hashed.
 Set `OC_SANDBOX_EVENTS_STDOUT=1` to also print them, with a `<3>` prefix on
-failures, for journald. `doctor` and `gc` write Prometheus textfiles to
+failures, for journald. `doctor` and `gc` write Prometheus textfiles (one `sc_oc_sandbox_<probe>.prom` each) to
 `OC_SANDBOX_TEXTFILE_DIR`.
 
 ## Development

@@ -12,7 +12,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { Subprocess } from "bun";
-import { Effect, Fiber, Schema } from "effect";
+import { Cause, Effect, Fiber, Schema } from "effect";
 
 import { type Materialized, materialize } from "./airlock";
 import { type SandboxRecord, writeRecord } from "./control";
@@ -417,6 +417,9 @@ export const up = (options: UpOptions) => {
                 }
                 as = asString(params["as"]) ?? basename(host);
                 const name = as;
+                // Tool binaries go under live/bin, which is on the guest PATH.
+                const liveDir = kind === "tool_bin" ? join(paths.live, "bin") : paths.live;
+                const key = kind === "tool_bin" ? `bin/${name}` : name;
                 const mounted = yield* emitGrant(
                   {
                     id: grantId,
@@ -426,14 +429,17 @@ export const up = (options: UpOptions) => {
                     ttlMs,
                   },
                   "allow",
-                  mount(ns, paths.live, host, name, kind === "tool_bin" ? "ro" : mode, { home }),
+                  mount(ns, liveDir, host, name, kind === "tool_bin" ? "ro" : mode, {
+                    home,
+                    stageDir: join(dirname(paths.live), ".stage"),
+                  }),
                 );
-                mounts.set(name, mounted as LiveMount);
-                undo = umount(ns, paths.live, name).pipe(
-                  Effect.tap(() => Effect.sync(() => mounts.delete(name))),
+                mounts.set(key, mounted as LiveMount);
+                undo = umount(ns, liveDir, name).pipe(
+                  Effect.tap(() => Effect.sync(() => mounts.delete(key))),
                   Effect.ignore,
                 );
-                extra = { path: `${GUEST.live}/${name}` };
+                extra = { path: `${GUEST.live}/${key}` };
                 break;
               }
               case "port_in":
@@ -695,6 +701,16 @@ const safeRead = (path: string) => {
 };
 
 /** Serve newline-delimited JSON requests on a 0600 Unix socket in a 0700 directory. */
+const errorReply = (error: unknown): Record<string, unknown> => ({
+  ok: false,
+  error:
+    typeof error === "object" && error !== null && "_tag" in error ? String(error._tag) : "error",
+  detail:
+    typeof error === "object" && error !== null && "reason" in error
+      ? `${String(error.reason)}${"detail" in error ? `:${String(error.detail)}` : ""}`
+      : String(error),
+});
+
 export const serveControl = (
   path: string,
   handle: (request: { method?: unknown; params?: unknown }) => Effect.Effect<unknown, unknown>,
@@ -723,24 +739,21 @@ export const serveControl = (
             socket.write(`${JSON.stringify({ ok: false, error: "bad_json" })}\n`);
             continue;
           }
+          // Every request gets one reply, even when the handler dies with a defect.
           void Effect.runPromise(
             handle(request).pipe(
-              Effect.map((result) => ({ ok: true, result })),
-              Effect.catch((error: unknown) =>
-                Effect.succeed({
-                  ok: false,
-                  error:
-                    typeof error === "object" && error !== null && "_tag" in error
-                      ? String(error._tag)
-                      : "error",
-                  detail:
-                    typeof error === "object" && error !== null && "reason" in error
-                      ? `${String(error.reason)}${"detail" in error ? `:${String(error.detail)}` : ""}`
-                      : String(error),
-                }),
-              ),
+              Effect.map((result): Record<string, unknown> => ({ ok: true, result })),
+              Effect.catchCause((cause) => Effect.succeed(errorReply(Cause.squash(cause)))),
             ),
-          ).then((reply) => socket.write(`${JSON.stringify(reply)}\n`));
+          )
+            .catch((error: unknown) => errorReply(error))
+            .then((reply) => {
+              try {
+                socket.write(`${JSON.stringify(reply)}\n`);
+              } catch {
+                // The client went away.
+              }
+            });
         }
       },
     },

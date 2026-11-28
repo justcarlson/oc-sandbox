@@ -239,10 +239,8 @@ export const land = (options: {
     yield* Effect.ensuring(
       Effect.gen(function* () {
         yield* git(["init", "-q", "--bare", staging]).pipe(Effect.mapError(fetchFailed));
-        writeFileSync(
-          join(staging, "objects", "info", "alternates"),
-          `${hostObjectsOf(options.hostRepo)}\n`,
-        );
+        const hostObjects = yield* hostObjectsOf(options.hostRepo);
+        writeFileSync(join(staging, "objects", "info", "alternates"), `${hostObjects}\n`);
         yield* git([
           "--git-dir",
           staging,
@@ -327,12 +325,14 @@ export const land = (options: {
     return { refs, changed, tripwires } satisfies LandResult;
   }).pipe(Effect.catchTag("CommandFailed", (e) => Effect.fail(fetchFailed(e))));
 
-const hostObjectsOf = (hostRepo: string) => {
-  const result = Bun.spawnSync(
-    ["git", "rev-parse", "--path-format=absolute", "--git-path", "objects"],
-    { cwd: hostRepo, env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" } },
+/** The host repo's absolute objects dir; fails rather than write an empty `alternates` line. */
+const hostObjectsOf = (hostRepo: string) =>
+  git(["rev-parse", "--path-format=absolute", "--git-path", "objects"], hostRepo).pipe(
+    Effect.mapError((e) => new AirlockError({ reason: "not_a_repo", detail: e.stderr })),
+    Effect.filterOrFail(
+      (path) => path !== "",
+      () => new AirlockError({ reason: "not_a_repo", detail: "no_objects_dir" }),
+    ),
   );
-  return result.stdout.toString().trim();
-};
 
 export const normalizeHostPath = (path: string) => normalize(path);

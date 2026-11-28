@@ -83,8 +83,18 @@ export type ControlReply =
 export const call = (socket: string, request: ControlRequest, timeoutMs = 30_000) =>
   Effect.tryPromise({
     try: () =>
-      new Promise<ControlReply>((resolve, reject) => {
+      new Promise<ControlReply>((resolvePromise, rejectPromise) => {
         let buffer = "";
+        // Settle once: `s.end()` can fire `close` synchronously after the reply arrived.
+        let settled = false;
+        const settle = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          fn();
+        };
+        const resolve = (reply: ControlReply) => settle(() => resolvePromise(reply));
+        const reject = (error: unknown) => settle(() => rejectPromise(error));
         const timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
         Bun.connect({
           unix: socket,
@@ -96,7 +106,6 @@ export const call = (socket: string, request: ControlRequest, timeoutMs = 30_000
               buffer += new TextDecoder().decode(chunk);
               const newline = buffer.indexOf("\n");
               if (newline === -1) return;
-              clearTimeout(timer);
               try {
                 resolve(JSON.parse(buffer.slice(0, newline)) as ControlReply);
               } catch (error) {
@@ -105,11 +114,9 @@ export const call = (socket: string, request: ControlRequest, timeoutMs = 30_000
               s.end();
             },
             close() {
-              clearTimeout(timer);
               reject(new Error("closed"));
             },
             connectError(_s, error) {
-              clearTimeout(timer);
               reject(error);
             },
           },

@@ -241,9 +241,10 @@ export const renderProm = (probe: string, result: Probe) => {
   };
   add(`${prefix}_success`, result.success ? 1 : 0, `1 when the last ${probe} run succeeded.`);
   add(
-    `sc_oc_sandbox_collector_timestamp_seconds`,
+    // One name per file: node_exporter rejects a metric name repeated across textfiles.
+    `${prefix}_timestamp_seconds`,
     result.timestampSeconds ?? Math.floor(Date.now() / 1000),
-    "Time of the last oc-sandbox collector run.",
+    `Time of the last ${probe} run.`,
   );
   if (result.success) {
     for (const [name, value] of Object.entries(result.gauges).toSorted(([a], [b]) =>

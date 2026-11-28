@@ -67,6 +67,7 @@ const describeError = (error: unknown) => {
 const print = (json: boolean, value: unknown) =>
   Effect.sync(() => {
     if (json) console.log(JSON.stringify({ ok: true, result: value }));
+    else if (value === undefined) return;
     else if (typeof value === "string") console.log(value);
     else console.log(JSON.stringify(value, null, 2));
   });
@@ -290,13 +291,11 @@ const runCommand = Command.make(
           Effect.succeed({ id, code: exit.code }),
         ),
       );
-      if (config.land) {
-        const landed = yield* landSandbox(result.id, false);
-        if (config.json)
-          console.log(JSON.stringify({ ok: true, result: { ...result, land: landed } }));
-      } else if (config.json) console.log(JSON.stringify({ ok: true, result }));
+      const landed = config.land ? { land: yield* landSandbox(result.id, false) } : {};
       process.exitCode = result.code;
-    }).pipe((effect) => output(config.json, effect.pipe(Effect.as(undefined))).pipe(Effect.asVoid)),
+      // The attached command already wrote its own output; only --json adds a summary.
+      return config.json ? { ...result, ...landed } : undefined;
+    }).pipe((effect) => output(config.json, effect)),
 ).pipe(
   Command.withDescription(
     "Run a command in a new sandbox, attached, then tear it down (args after --)",
