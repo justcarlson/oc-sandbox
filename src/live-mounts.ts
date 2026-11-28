@@ -79,12 +79,16 @@ const enter = (ns: MountNamespace, script: string, args: ReadonlyArray<string>) 
 /**
  * `mount --move` fails with EINVAL when the moved mount sits under a shared parent, and the
  * staging directory's parent can be shared (for example `/run/user/<uid>` on Ubuntu). So the
- * staging directory ($4) is first made a private mount of its own.
+ * staging directory ($4) is first made a private mount of its own. On Ubuntu kernels the
+ * fd-based mount API (`open_tree` plus `move_mount`, the util-linux 2.39+ default) is refused
+ * with EACCES inside a user namespace, so libmount is told to use classic `mount(2)`.
  */
+const CLASSIC = "export LIBMOUNT_FORCE_MOUNT2=always; ";
 export const RO_SCRIPT =
+  CLASSIC +
   'set -e; mountpoint -q "$4" || { mount --bind "$4" "$4"; mount --make-private "$4"; }; ' +
   'mount --bind "$1" "$3"; mount -o remount,bind,ro "$3"; mount --move "$3" "$2"';
-const RW_SCRIPT = 'set -e; mount --bind "$1" "$2"';
+const RW_SCRIPT = CLASSIC + 'set -e; mount --bind "$1" "$2"';
 
 /** Remove an empty mount point; never throws, so cleanup cannot turn an error into a defect. */
 export const removeMountPoint = (path: string, isDir: boolean) => {
