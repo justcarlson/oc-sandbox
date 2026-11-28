@@ -184,7 +184,11 @@ const KEEPALIVE = new TextEncoder().encode(": keepalive\n\n");
  * Pass an SSE stream through, adding `: keepalive` comments when it is idle. A comment is only
  * sent at an event boundary (after a blank line), so it never splits an event.
  */
-export const withKeepalive = (body: ReadableStream<Uint8Array>, intervalMs: number) => {
+export const withKeepalive = (
+  body: ReadableStream<Uint8Array>,
+  intervalMs: number,
+  options: { readonly shouldClose?: () => boolean } = {},
+) => {
   const reader = body.getReader();
   let boundary = true;
   let tail = "";
@@ -194,6 +198,16 @@ export const withKeepalive = (body: ReadableStream<Uint8Array>, intervalMs: numb
       let last = Date.now();
       timer = setInterval(
         () => {
+          if (options.shouldClose?.() === true) {
+            clearInterval(timer);
+            void reader.cancel("slot_target_changed").catch(() => {});
+            try {
+              controller.close();
+            } catch {
+              // Stream already closed.
+            }
+            return;
+          }
           if (boundary && Date.now() - last >= intervalMs) {
             try {
               controller.enqueue(KEEPALIVE);
@@ -203,7 +217,7 @@ export const withKeepalive = (body: ReadableStream<Uint8Array>, intervalMs: numb
             }
           }
         },
-        Math.max(10, Math.floor(intervalMs / 3)),
+        Math.min(250, Math.max(10, Math.floor(intervalMs / 3))),
       );
       void (async () => {
         try {
@@ -215,9 +229,17 @@ export const withKeepalive = (body: ReadableStream<Uint8Array>, intervalMs: numb
             tail = (tail + new TextDecoder().decode(value)).slice(-4);
             boundary = tail.endsWith("\n\n") || tail.endsWith("\r\n\r\n");
           }
-          controller.close();
+          try {
+            controller.close();
+          } catch {
+            // Already closed on target change.
+          }
         } catch (error) {
-          controller.error(error);
+          try {
+            controller.error(error);
+          } catch {
+            // Already closed on target change.
+          }
         } finally {
           clearInterval(timer);
         }
@@ -317,7 +339,11 @@ export const startSlotProxy = (options: ProxyOptions) => {
       responseHeaders.delete(name);
     const sse = (upstream.headers.get("content-type") ?? "").includes("text/event-stream");
     const stream =
-      sse && upstream.body !== null ? withKeepalive(upstream.body, keepaliveMs) : upstream.body;
+      sse && upstream.body !== null
+        ? withKeepalive(upstream.body, keepaliveMs, {
+            shouldClose: () => resolveTarget().controlSocket !== target.controlSocket,
+          })
+        : upstream.body;
     return new Response(stream, { status: upstream.status, headers: responseHeaders });
   };
 

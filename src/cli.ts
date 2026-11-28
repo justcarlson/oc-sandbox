@@ -226,9 +226,12 @@ const upCommand = Command.make(
                 yield* Effect.sleep(50);
                 continue;
               }
-              yield* Effect.promise(() =>
+              const readyUp = yield* Effect.promise(() =>
                 waitForUpstreamReady(lease.control_socket, lease.sandbox_password),
               );
+              if (!readyUp) {
+                return yield* Effect.fail({ _tag: "UpFailed", detail: "opencode_not_ready" });
+              }
             }
             return record.value;
           }
