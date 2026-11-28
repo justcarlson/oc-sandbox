@@ -1,0 +1,290 @@
+// Real Linux integration: bwrap, the live-mount holder namespace and compiled binaries.
+// Skips as a whole when bwrap or unprivileged user namespaces are not available.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it } from "@effect/vitest";
+import { Effect, Fiber, Schema } from "effect";
+
+import { call } from "../src/control";
+import { RO_SCRIPT } from "../src/live-mounts";
+import { SandboxSpec } from "../src/spec";
+import { up } from "../src/supervisor";
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+const probe = (argv: Array<string>) => {
+  try {
+    return Bun.spawnSync(argv, { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+  } catch {
+    return false;
+  }
+};
+const hasBwrap =
+  Bun.which("bwrap") !== null && Bun.which("unshare") !== null && Bun.which("nsenter") !== null;
+const userns =
+  hasBwrap &&
+  probe(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "true"]) &&
+  probe(["unshare", "-Ur", "true"]);
+const OPENCODE = "/usr/lib/opencode/opencode";
+const hasOpencode = existsSync(OPENCODE);
+
+const spec = (fields: Record<string, unknown>) =>
+  Schema.decodeUnknownSync(SandboxSpec)({ name: "itest", airlock: false, ...fields });
+
+const workdir = () => mkdtempSync(join(tmpdir(), "oc-sbx-it-"));
+
+describe.skipIf(!userns)("bwrap sandbox", () => {
+  it.skipIf(!hasOpencode)(
+    "runs the host opencode and hides ~/.ssh",
+    async () => {
+      const ws = workdir();
+      const script = [
+        `${OPENCODE} --version > version.txt 2>&1`,
+        `ls "$HOME/.ssh" > ssh.txt 2>&1 || true`,
+        `test -e /proc/1/root/etc/shadow && echo visible > shadow.txt || echo hidden > shadow.txt`,
+      ].join("; ");
+      const result = await Effect.runPromise(
+        up({
+          spec: spec({ workspace: ws }),
+          baseDir: ws,
+          id: "it-version",
+          command: ["sh", "-c", script],
+          eventsPath: join(ws, ".events"),
+        }),
+      );
+      expect(result.code).toBe(0);
+      expect(readFileSync(join(ws, "version.txt"), "utf8").trim()).toMatch(/\d+\.\d+\.\d+/);
+      expect(readFileSync(join(ws, "ssh.txt"), "utf8")).toContain("No such file or directory");
+      expect(readFileSync(join(ws, "shadow.txt"), "utf8").trim()).toBe("hidden");
+      const event = JSON.parse(readFileSync(join(ws, ".events"), "utf8").trim()) as Record<
+        string,
+        unknown
+      >;
+      expect(event).toMatchObject({ event: "sandbox.run", outcome: "success", tier: "bwrap" });
+    },
+    60_000,
+  );
+
+  it("propagates a live mount and its unmount into a running sandbox, read-only", async () => {
+    const ws = workdir();
+    const share = join(workdir(), "share");
+    mkdirSync(share);
+    writeFileSync(join(share, "hello.txt"), "from host\n");
+    // The sandbox waits for the mount, records what it sees, then waits for the unmount.
+    const script = [
+      "i=0; while [ ! -f /mnt/live/share/hello.txt ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done",
+      "cat /mnt/live/share/hello.txt > seen.txt",
+      "(echo x > /mnt/live/share/write.txt) 2>/dev/null && echo rw > mode.txt || echo ro > mode.txt",
+      "touch mounted.flag",
+      "i=0; while [ -e /mnt/live/share/hello.txt ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done",
+      "[ -e /mnt/live/share/hello.txt ] && echo still > after.txt || echo gone > after.txt",
+    ].join("\n");
+    let hostSocket = "";
+    const ready = Promise.withResolvers<void>();
+    const fiber = Effect.runFork(
+      up({
+        spec: spec({ workspace: ws }),
+        baseDir: ws,
+        id: "it-live",
+        command: ["sh", "-c", script],
+        eventsPath: join(ws, ".events"),
+        onReady: (record) => {
+          hostSocket = record.host_socket;
+          ready.resolve();
+        },
+      }),
+    );
+    // Fail fast if the sandbox dies before it is ready.
+    void Effect.runPromise(Fiber.await(fiber)).then((exit) =>
+      ready.reject(new Error(`exited early: ${String(exit)}`)),
+    );
+    await ready.promise;
+    const started = Date.now();
+    const grant = (await Effect.runPromise(
+      call(hostSocket, {
+        method: "allow",
+        params: { kind: "mount", value: share, as: "share", mode: "ro" },
+      }),
+    )) as { path: string };
+    expect(grant.path).toBe("/mnt/live/share");
+    const denied = await Effect.runPromise(
+      Effect.flip(
+        call(hostSocket, {
+          method: "allow",
+          params: { kind: "mount", value: join(homedir(), ".ssh") },
+        }),
+      ),
+    );
+    expect(denied.detail).toContain("sensitive_path");
+    while (!existsSync(join(ws, "mounted.flag")) && Date.now() - started < 20_000)
+      await Bun.sleep(50);
+    await Effect.runPromise(call(hostSocket, { method: "umount", params: { name: "share" } }));
+    const exit = await Effect.runPromise(Fiber.await(fiber));
+    expect(exit._tag).toBe("Success");
+    expect(readFileSync(join(ws, "seen.txt"), "utf8")).toBe("from host\n");
+    expect(readFileSync(join(ws, "mode.txt"), "utf8").trim()).toBe("ro");
+    expect(existsSync(join(share, "write.txt"))).toBe(false);
+    expect(readFileSync(join(ws, "after.txt"), "utf8").trim()).toBe("gone");
+    const events = readFileSync(join(ws, ".events"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(events.map((e) => `${e["event"]}:${e["action"] ?? e["outcome"]}`)).toEqual([
+      "sandbox.grant:allow",
+      "sandbox.grant:deny",
+      "sandbox.grant:revoke",
+      "sandbox.run:success",
+    ]);
+  }, 60_000);
+
+  it("moves a read-only mount out of a staging dir whose parent is a shared mount", () => {
+    // Ubuntu's /run/user/<uid> is shared; `mount --move` refuses to move from under it.
+    const root = workdir();
+    for (const dir of ["src", "run/.stage/data", "run/live/data"])
+      mkdirSync(join(root, dir), { recursive: true });
+    writeFileSync(join(root, "src", "f"), "x\n");
+    const run = join(root, "run");
+    const result = Bun.spawnSync(
+      [
+        "unshare",
+        "-Ur",
+        "-m",
+        "--propagation",
+        "unchanged",
+        "sh",
+        "-c",
+        `mount -n --bind "$5" "$5"; mount -n --make-shared "$5"; ${RO_SCRIPT}; cat "$2/f"; ! touch "$2/w" 2>/dev/null`,
+        "sh",
+        join(root, "src"),
+        join(run, "live", "data"),
+        join(run, ".stage", "data"),
+        join(run, ".stage"),
+        run,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(result.stdout.toString()).toBe("x\n");
+  });
+
+  it("puts tool_bin grants on the guest PATH", async () => {
+    const ws = workdir();
+    const tool = join(workdir(), "hello-tool");
+    writeFileSync(tool, "#!/bin/sh\necho tool-ran\n", { mode: 0o755 });
+    const script = [
+      "i=0; while ! command -v hello-tool >/dev/null && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done",
+      "hello-tool > tool.txt 2>&1",
+      "command -v hello-tool > where.txt",
+    ].join("\n");
+    let hostSocket = "";
+    const ready = Promise.withResolvers<void>();
+    const fiber = Effect.runFork(
+      up({
+        spec: spec({ workspace: ws }),
+        baseDir: ws,
+        id: "it-tool",
+        command: ["sh", "-c", script],
+        eventsPath: join(ws, ".events"),
+        onReady: (record) => {
+          hostSocket = record.host_socket;
+          ready.resolve();
+        },
+      }),
+    );
+    void Effect.runPromise(Fiber.await(fiber)).then((exit) =>
+      ready.reject(new Error(`exited early: ${String(exit)}`)),
+    );
+    await ready.promise;
+    const grant = (await Effect.runPromise(
+      call(hostSocket, { method: "allow", params: { kind: "tool_bin", value: tool } }),
+    )) as { path: string };
+    expect(grant.path).toBe("/mnt/live/bin/hello-tool");
+    const exit = await Effect.runPromise(Fiber.await(fiber));
+    expect(exit._tag).toBe("Success");
+    expect(readFileSync(join(ws, "tool.txt"), "utf8").trim()).toBe("tool-ran");
+    expect(readFileSync(join(ws, "where.txt"), "utf8").trim()).toBe("/mnt/live/bin/hello-tool");
+  }, 60_000);
+
+  it.skipIf(Bun.which("bash") === null)(
+    "starts the command only after spec mounts and port tunnels are in place",
+    async () => {
+      // Use a freshly built guest relay; `dist/` may not exist yet when tests run in CI.
+      const bin = workdir();
+      const guest = join(bin, "oc-sandbox-guest");
+      const build = Bun.spawnSync(
+        ["bun", "build", "--compile", join(repoRoot, "src/guest-shim.ts"), "--outfile", guest],
+        { stdout: "ignore", stderr: "pipe" },
+      );
+      expect(build.exitCode, build.stderr.toString()).toBe(0);
+      const server = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        socket: {
+          open(socket) {
+            socket.end("pong\n");
+          },
+          data() {},
+        },
+      });
+      const previous = process.env["OC_SANDBOX_GUEST"];
+      process.env["OC_SANDBOX_GUEST"] = guest;
+      try {
+        const ws = workdir();
+        const docs = join(workdir(), "docs");
+        mkdirSync(docs);
+        writeFileSync(join(docs, "input.txt"), "declared\n");
+        // No waiting loop: the files must be there on the first try.
+        const script = [
+          "cat /mnt/live/docs/input.txt > seen.txt 2>&1",
+          `exec 3<>/dev/tcp/127.0.0.1/${server.port} && head -n1 <&3 > port.txt 2>&1`,
+        ].join("\n");
+        const result = await Effect.runPromise(
+          up({
+            spec: spec({
+              workspace: ws,
+              mount: [{ host: docs, as: "docs" }],
+              ports: { outbound: [server.port] },
+            }),
+            baseDir: ws,
+            id: "it-start",
+            command: ["bash", "-c", script],
+            eventsPath: join(ws, ".events"),
+          }),
+        );
+        expect(result.code).toBe(0);
+        expect(readFileSync(join(ws, "seen.txt"), "utf8")).toBe("declared\n");
+        expect(readFileSync(join(ws, "port.txt"), "utf8")).toBe("pong\n");
+      } finally {
+        server.stop(true);
+        if (previous === undefined) delete process.env["OC_SANDBOX_GUEST"];
+        else process.env["OC_SANDBOX_GUEST"] = previous;
+      }
+    },
+    60_000,
+  );
+});
+
+describe.skipIf(!userns)("compiled binaries", () => {
+  it("builds oc-sandbox and oc-sandbox-guest with bun build --compile", () => {
+    const out = workdir();
+    for (const [entry, name] of [
+      ["src/cli.ts", "oc-sandbox"],
+      ["src/guest-shim.ts", "oc-sandbox-guest"],
+    ] as const) {
+      const outfile = join(out, name);
+      const build = Bun.spawnSync(
+        ["bun", "build", "--compile", join(repoRoot, entry), "--outfile", outfile],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      expect(build.exitCode, build.stderr.toString()).toBe(0);
+      const version = Bun.spawnSync([outfile, "--version"], { stdout: "pipe" });
+      expect(version.exitCode).toBe(0);
+      expect(version.stdout.toString()).toContain("0.1.0");
+    }
+  }, 180_000);
+});

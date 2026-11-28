@@ -1,0 +1,362 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { afterEach, describe, expect, it } from "@effect/vitest";
+import { Effect } from "effect";
+
+import { call } from "../src/control";
+import {
+  acquireLease,
+  authorized,
+  parseServeFlags,
+  readLease,
+  releaseLease,
+  requestPath,
+  rewriteMcpRegistration,
+  serverName,
+  sessionPayload,
+  slotSpecPath,
+  startSlotProxy,
+  withKeepalive,
+} from "../src/slot-proxy";
+import type { SlotLease } from "../src/spec";
+import { serveControl } from "../src/supervisor";
+
+const header = (user: string, pass: string) =>
+  `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
+
+const lease = (overrides: Partial<SlotLease> = {}): SlotLease => ({
+  slot: "opencode-sbx-1",
+  sandbox_id: "sbx-a",
+  pid: process.pid,
+  control_socket: "/nonexistent/control.sock",
+  host_socket: "/nonexistent/host.sock",
+  t3_mcp: "none",
+  leased_at: new Date().toISOString(),
+  ...overrides,
+});
+
+describe("slot lease", () => {
+  it.effect("is exclusive while the holder lives, and only the holder releases it", () =>
+    Effect.gen(function* () {
+      yield* acquireLease(lease());
+      const busy = yield* Effect.flip(acquireLease(lease({ sandbox_id: "sbx-b" })));
+      expect(busy.reason).toBe("busy");
+      yield* releaseLease("opencode-sbx-1", "sbx-b");
+      expect(readLease("opencode-sbx-1")?.sandbox_id).toBe("sbx-a");
+      yield* releaseLease("opencode-sbx-1", "sbx-a");
+      expect(readLease("opencode-sbx-1")).toBeUndefined();
+    }),
+  );
+
+  it.effect("replaces a lease whose holder is gone", () =>
+    Effect.gen(function* () {
+      const dead = Bun.spawnSync(["true"]).pid;
+      yield* acquireLease(lease({ slot: "opencode-sbx-2", pid: dead, sandbox_id: "sbx-dead" }));
+      const taken = yield* acquireLease(lease({ slot: "opencode-sbx-2", sandbox_id: "sbx-new" }));
+      expect(taken.sandbox_id).toBe("sbx-new");
+    }),
+  );
+
+  it.effect("rejects slot names outside opencode-sbx-<N>", () =>
+    Effect.gen(function* () {
+      const error = yield* Effect.flip(acquireLease(lease({ slot: "opencode-main" })));
+      expect(error.reason).toBe("bad_slot");
+    }),
+  );
+
+  it("has exactly one winner when many processes race", async () => {
+    const startAt = Date.now() + 1500;
+    const contenders = Array.from({ length: 8 }, () =>
+      Bun.spawn(
+        ["bun", join(dirname(fileURLToPath(import.meta.url)), "fixtures", "lease-race.ts")],
+        {
+          env: { ...process.env, RACE_START_AT: String(startAt) },
+          stdout: "pipe",
+          stderr: "inherit",
+        },
+      ),
+    );
+    const results = await Promise.all(
+      contenders.map(async (p) => (await new Response(p.stdout).text()).trim()),
+    );
+    expect(results.filter((r) => r === "won")).toHaveLength(1);
+    expect(results.filter((r) => r === "busy")).toHaveLength(7);
+  });
+});
+
+describe("serve flags and names", () => {
+  it("accepts only T3's loopback serve flags", () => {
+    expect(parseServeFlags(["--hostname=127.0.0.1", "--port=4123"])).toEqual({
+      hostname: "127.0.0.1",
+      port: 4123,
+    });
+    expect(parseServeFlags(["--port=4123", "--hostname=127.0.0.1"])).toEqual({
+      hostname: "127.0.0.1",
+      port: 4123,
+    });
+    expect(parseServeFlags(["--hostname=0.0.0.0", "--port=4123"])).toBeUndefined();
+    expect(parseServeFlags(["--hostname=127.0.0.1", "--port=99999"])).toBeUndefined();
+    expect(parseServeFlags(["--hostname=127.0.0.1"])).toBeUndefined();
+    expect(parseServeFlags(["--hostname=127.0.0.1", "--port=1", "--extra=1"])).toBeUndefined();
+  });
+
+  it("shortens long T3 MCP server names in request paths", () => {
+    const long = `t3-code-${"x".repeat(70)}`;
+    expect(serverName(long)).toMatch(/^t3-code-[0-9a-f]{32}$/);
+    expect(serverName("t3-code-short")).toBe("t3-code-short");
+    expect(requestPath(`/api/experimental/mcp/${long}/connect`)).toBe(
+      `/api/experimental/mcp/${serverName(long)}/connect`,
+    );
+  });
+
+  it("checks Basic auth by password", () => {
+    expect(authorized(header("opencode", "pw"), "pw")).toBe(true);
+    expect(authorized(header("opencode", "nope"), "pw")).toBe(false);
+    expect(authorized(null, "pw")).toBe(false);
+    expect(authorized("Bearer pw", "pw")).toBe(false);
+  });
+
+  it("rewrites remote MCP registrations to the gated endpoint and refuses local ones", () => {
+    const rewrite = rewriteMcpRegistration({
+      config: { type: "remote", url: "https://mcp.example.com", headers: { a: "b" } },
+    });
+    expect(rewrite?.upstream).toEqual({ url: "https://mcp.example.com", headers: { a: "b" } });
+    expect(rewrite?.body).toEqual({
+      config: { type: "remote", url: "http://127.0.0.1:18773/mcp", headers: {} },
+    });
+    expect(rewriteMcpRegistration({ type: "local", command: ["x"] })).toBeUndefined();
+  });
+});
+
+describe("keepalive", () => {
+  it("adds SSE comments only at event boundaries", async () => {
+    const { readable: source, writable } = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = writable.getWriter();
+    const push = (chunk: string) => void writer.write(new TextEncoder().encode(chunk));
+    const close = () => void writer.close();
+    const reader = withKeepalive(source, 40).getReader();
+    const chunks: Array<string> = [];
+    const pump = (async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        chunks.push(new TextDecoder().decode(value));
+      }
+    })();
+    push("data: half");
+    await Bun.sleep(150);
+    expect(chunks.join("")).toBe("data: half");
+    push(" done\n\n");
+    await Bun.sleep(150);
+    close();
+    await pump;
+    const output = chunks.join("");
+    expect(output.startsWith("data: half done\n\n: keepalive\n\n")).toBe(true);
+  });
+});
+
+describe("session grants and fallback spec", () => {
+  it("shortens whole-server grants the same way as MCP paths", () => {
+    const long = `t3-code-${"x".repeat(80)}`;
+    expect(
+      sessionPayload({
+        title: "t",
+        permissions: [
+          { permission: "mcp", action: `${long}_*` },
+          { permission: "mcp", action: "search_docs" },
+          "odd",
+        ],
+      }),
+    ).toEqual({
+      title: "t",
+      permissions: [
+        { permission: "mcp", action: `${serverName(long)}_*` },
+        { permission: "mcp", action: "search_docs" },
+        "odd",
+      ],
+    });
+    expect(sessionPayload({ title: "t" })).toEqual({ title: "t" });
+  });
+
+  it("uses ./oc-sandbox.toml, then a readable OC_SANDBOX_DEFAULT_SPEC, then defaults", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "oc-sbx-slotspec-"));
+    const fallback = join(mkdtempSync(join(tmpdir(), "oc-sbx-slotspec-")), "default.toml");
+    expect(slotSpecPath(cwd, {})).toBeUndefined();
+    expect(slotSpecPath(cwd, { OC_SANDBOX_DEFAULT_SPEC: fallback })).toBeUndefined();
+    writeFileSync(fallback, 'name = "d"\n');
+    expect(slotSpecPath(cwd, { OC_SANDBOX_DEFAULT_SPEC: fallback })).toBe(fallback);
+    writeFileSync(join(cwd, "oc-sandbox.toml"), 'name = "local"\n');
+    expect(slotSpecPath(cwd, { OC_SANDBOX_DEFAULT_SPEC: fallback })).toBe(
+      join(cwd, "oc-sandbox.toml"),
+    );
+  });
+});
+
+describe("control socket", () => {
+  it("round-trips a request and maps remote errors", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "oc-sbx-ctl-")), "host.sock");
+    const server = serveControl(path, (request) =>
+      request.method === "boom"
+        ? Effect.fail({ _tag: "SupervisorError", reason: "denied", detail: "nope" })
+        : Effect.succeed({ echo: request.method }),
+    );
+    try {
+      expect(await Effect.runPromise(call(path, { method: "status" }))).toEqual({ echo: "status" });
+      const error = await Effect.runPromise(Effect.flip(call(path, { method: "boom" })));
+      expect(error.reason).toBe("remote");
+      expect(error.detail).toBe("SupervisorError: denied:nope");
+    } finally {
+      server.stop();
+    }
+  });
+
+  it("still replies when the handler dies with a defect", async () => {
+    const path = join(mkdtempSync(join(tmpdir(), "oc-sbx-ctl-")), "host.sock");
+    const server = serveControl(path, () =>
+      Effect.die(Object.assign(new Error("EISDIR"), { code: "EISDIR" })),
+    );
+    try {
+      const error = await Effect.runPromise(Effect.flip(call(path, { method: "mount" })));
+      expect(error.reason).toBe("remote");
+      expect(error.detail).toContain("EISDIR");
+    } finally {
+      server.stop();
+    }
+  });
+});
+
+describe("slot proxy", () => {
+  const stops: Array<() => void> = [];
+  afterEach(() => {
+    for (const stop of stops.splice(0)) stop();
+  });
+
+  const setup = (t3Mcp: "none" | "allowlist") => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-sbx-proxy-"));
+    const controlSocket = join(dir, "control.sock");
+    const hostSocket = join(dir, "host.sock");
+    const seen: Array<{ method: string; path: string; auth: string | null; body: string }> = [];
+    const upstreams: Array<unknown> = [];
+    const sandbox = Bun.serve({
+      unix: controlSocket,
+      fetch: async (request) => {
+        const url = new URL(request.url);
+        seen.push({
+          method: request.method,
+          path: url.pathname,
+          auth: request.headers.get("authorization"),
+          body: await request.text(),
+        });
+        if (url.pathname === "/event") {
+          return new Response(
+            new ReadableStream({
+              start: (c) => c.enqueue(new TextEncoder().encode("data: hi\n\n")),
+            }),
+            {
+              headers: { "content-type": "text/event-stream" },
+            },
+          );
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    const host = serveControl(hostSocket, (request) =>
+      Effect.sync(() => {
+        upstreams.push(request.params);
+        return { mcp_url: "http://127.0.0.1:18773/mcp" };
+      }),
+    );
+    const proxy = startSlotProxy({
+      port: 0,
+      password: "pw",
+      target: { controlSocket, hostSocket, t3Mcp },
+      keepaliveMs: 50,
+    });
+    stops.push(
+      () => proxy.stop(),
+      () => host.stop(),
+      () => sandbox.stop(true),
+    );
+    const base = `http://127.0.0.1:${proxy.port}`;
+    const auth = { authorization: `Basic ${Buffer.from("opencode:pw").toString("base64")}` };
+    return { base, auth, seen, upstreams };
+  };
+
+  it("requires auth and strips it before forwarding", async () => {
+    const { base, auth, seen } = setup("none");
+    expect((await fetch(`${base}/session`)).status).toBe(401);
+    const response = await fetch(`${base}/session`, { headers: auth });
+    expect(response.status).toBe(200);
+    expect(seen[0]).toMatchObject({ method: "GET", path: "/session", auth: null });
+  });
+
+  it("keeps SSE alive", async () => {
+    const { base, auth } = setup("none");
+    const response = await fetch(`${base}/event`, { headers: auth });
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+    let text = "";
+    while (!text.includes(": keepalive"))
+      text += new TextDecoder().decode((await reader.read()).value);
+    expect(text.startsWith("data: hi\n\n")).toBe(true);
+    await reader.cancel();
+  });
+
+  it("refuses MCP registration when t3_mcp is none", async () => {
+    const { base, auth, seen } = setup("none");
+    const response = await fetch(`${base}/api/experimental/mcp/t3-code`, {
+      method: "PUT",
+      headers: auth,
+      body: JSON.stringify({ config: { type: "remote", url: "https://mcp.example.com" } }),
+    });
+    expect(response.status).toBe(403);
+    expect(seen).toEqual([]);
+  });
+
+  it("routes allowlisted MCP registration through mcp.sock", async () => {
+    const { base, auth, seen, upstreams } = setup("allowlist");
+    const put = (config: unknown) =>
+      fetch(`${base}/api/experimental/mcp/t3-code`, {
+        method: "PUT",
+        headers: auth,
+        body: JSON.stringify({ config }),
+      });
+    expect(
+      (
+        await put({
+          type: "remote",
+          url: "https://mcp.example.com",
+          headers: { "x-token-ref": "r" },
+        })
+      ).status,
+    ).toBe(200);
+    expect(upstreams).toEqual([
+      { url: "https://mcp.example.com", headers: { "x-token-ref": "r" } },
+    ]);
+    expect(JSON.parse(seen[0]?.body ?? "{}")).toEqual({
+      config: { type: "remote", url: "http://127.0.0.1:18773/mcp", headers: {} },
+    });
+    expect((await put({ type: "local", command: ["sh"] })).status).toBe(501);
+  });
+
+  it("rewrites session grants only when t3_mcp is allowlist", async () => {
+    const long = `t3-code-${"y".repeat(80)}`;
+    const body = JSON.stringify({ permissions: [{ permission: "mcp", action: `${long}_*` }] });
+    const post = (base: string, auth: Record<string, string>) =>
+      fetch(`${base}/api/session/abc`, {
+        method: "PATCH",
+        headers: { ...auth, "content-type": "application/json" },
+        body,
+      });
+    const allow = setup("allowlist");
+    expect((await post(allow.base, allow.auth)).status).toBe(200);
+    expect(JSON.parse(allow.seen[0]?.body ?? "{}")).toEqual({
+      permissions: [{ permission: "mcp", action: `${serverName(long)}_*` }],
+    });
+    const none = setup("none");
+    await post(none.base, none.auth);
+    expect(none.seen[0]?.body).toBe(body);
+  });
+});
