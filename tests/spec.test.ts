@@ -4,6 +4,8 @@ import { Effect } from "effect";
 import { parseSpec, runnerFor, wideEventKeys } from "../src/spec";
 import { parseTtl } from "../src/util";
 
+const of = (toml: string) => parseSpec(`name = "r"\n${toml}`).pipe(Effect.map(runnerFor));
+
 describe("spec", () => {
   it.effect("fills defaults for a minimal spec", () =>
     Effect.gen(function* () {
@@ -39,6 +41,70 @@ packages = ["ripgrep"]
       expect(spec.limits?.memory).toBe("2G");
       expect(runnerFor(spec)).toBe("podman");
     }),
+  );
+
+  it.effect("decodes [kvm] with defaults and explicit values", () =>
+    Effect.gen(function* () {
+      const minimal = yield* parseSpec('name = "vm"\ntier = "kvm"\n[kvm]\nimage = "base.qcow2"\n');
+      expect(minimal.tier).toBe("kvm");
+      expect(minimal.kvm).toEqual({ image: "base.qcow2", vcpus: 2, memory_mb: 4096 });
+      const full = yield* parseSpec(`
+name = "vm"
+tier = "kvm"
+[kvm]
+image = "/images/base.qcow2"
+vcpus = 4
+memory_mb = 8192
+kernel = "/boot/vmlinuz"
+initrd = "/boot/initrd.img"
+virtiofsd = "/usr/lib/virtiofsd"
+`);
+      expect(full.kvm).toEqual({
+        image: "/images/base.qcow2",
+        vcpus: 4,
+        memory_mb: 8192,
+        kernel: "/boot/vmlinuz",
+        initrd: "/boot/initrd.img",
+        virtiofsd: "/usr/lib/virtiofsd",
+      });
+      // The section alone is valid: the supervisor, not the schema, demands an image.
+      const bare = yield* parseSpec('name = "vm"\ntier = "kvm"\n[kvm]\n');
+      expect(bare.kvm?.image).toBeUndefined();
+      const none = yield* parseSpec('name = "vm"\n');
+      expect(none.tier).toBeUndefined();
+      expect(none.kvm).toBeUndefined();
+    }),
+  );
+
+  it.effect("rejects an unknown tier and out-of-range [kvm] limits", () =>
+    Effect.gen(function* () {
+      for (const text of [
+        'name = "ok"\ntier = "xen"',
+        'name = "ok"\n[kvm]\nvcpus = 0',
+        'name = "ok"\n[kvm]\nvcpus = 1.5',
+        'name = "ok"\n[kvm]\nmemory_mb = 16',
+        'name = "ok"\n[kvm]\nimage = 7',
+      ]) {
+        const error = yield* Effect.flip(parseSpec(text));
+        expect(error.reason).toBe("schema_invalid");
+      }
+    }),
+  );
+
+  it.effect(
+    "picks the runner: an explicit tier wins, else Podman for image or GUI, else bwrap",
+    () =>
+      Effect.gen(function* () {
+        expect(yield* of("")).toBe("bwrap");
+        expect(yield* of("gui = true")).toBe("podman");
+        expect(yield* of("[image]\npackages = []")).toBe("podman");
+        expect(yield* of('tier = "kvm"')).toBe("kvm");
+        expect(yield* of('tier = "kvm"\ngui = true\n[image]\npackages = []')).toBe("kvm");
+        expect(yield* of('tier = "bwrap"\n[image]\npackages = []')).toBe("bwrap");
+        expect(yield* of('tier = "podman"')).toBe("podman");
+        // [kvm] alone never switches the tier on.
+        expect(yield* of('[kvm]\nimage = "base.qcow2"')).toBe("bwrap");
+      }),
   );
 
   it.effect("rejects bad names, mount names and ports", () =>

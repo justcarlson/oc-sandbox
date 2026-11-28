@@ -15,6 +15,7 @@ export class MountError extends Schema.TaggedError<MountError>()("MountError", {
     "not_mounted",
     "mount_failed",
     "no_namespace",
+    "unsupported",
   ]),
   detail: Schema.String,
 }) {}
@@ -22,10 +23,19 @@ export class MountError extends Schema.TaggedError<MountError>()("MountError", {
 /**
  * Where live mounts are made. For bwrap, `holderPid` is the process that owns the user and
  * mount namespace that bwrap was started from. For Podman, mounts go through `podman unshare`.
+ *
+ * A `kvm` guest has no live mounts. The host could bind a path under an exported `live/`
+ * directory, but virtiofsd (and QEMU's 9p) serve one file system and do not follow a mount made
+ * after they started: the guest would never see it, and a read-only remount would not carry over.
+ * Every mount there fails with `MountError { reason: "unsupported" }` instead of looking like it
+ * worked.
  */
 export type MountNamespace =
   | { readonly kind: "bwrap"; readonly holderPid: number }
-  | { readonly kind: "podman" };
+  | { readonly kind: "podman" }
+  | { readonly kind: "kvm" };
+
+type HostNamespace = Exclude<MountNamespace, { readonly kind: "kvm" }>;
 
 const SETUP = 'set -e; mount -n --bind "$1" "$1"; mount -n --make-rshared "$1"; shift; exec "$@"';
 
@@ -59,7 +69,7 @@ export const preparePodmanLive = (live: string) =>
     live,
   ]).pipe(Effect.mapError((e) => new MountError({ reason: "no_namespace", detail: e.stderr })));
 
-const enter = (ns: MountNamespace, script: string, args: ReadonlyArray<string>) =>
+const enter = (ns: HostNamespace, script: string, args: ReadonlyArray<string>) =>
   ns.kind === "bwrap"
     ? [
         "nsenter",
@@ -119,6 +129,7 @@ export const mount = (
   options: { readonly home?: string; readonly stageDir?: string } = {},
 ) =>
   Effect.gen(function* () {
+    if (ns.kind === "kvm") return yield* new MountError({ reason: "unsupported", detail: "kvm" });
     if (!NAME.test(name)) return yield* new MountError({ reason: "bad_name", detail: name });
     const source = resolve(hostPath);
     if (isSensitivePath(source, options))
@@ -159,6 +170,7 @@ export const mount = (
 /** Lazily unmount `<live>/<name>` (`umount -l`) and remove the mount point. */
 export const umount = (ns: MountNamespace, live: string, name: string) =>
   Effect.gen(function* () {
+    if (ns.kind === "kvm") return yield* new MountError({ reason: "unsupported", detail: "kvm" });
     if (!NAME.test(name)) return yield* new MountError({ reason: "bad_name", detail: name });
     const target = join(live, name);
     if (!existsSync(target)) return yield* new MountError({ reason: "not_mounted", detail: name });

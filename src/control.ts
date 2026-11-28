@@ -17,7 +17,7 @@ export type SandboxRecord = {
   readonly id: string;
   readonly run_id: string;
   readonly supervisor_pid: number;
-  readonly runner: "bwrap" | "podman";
+  readonly runner: "bwrap" | "podman" | "kvm";
   readonly holder_pid?: number;
   readonly slot?: string;
   readonly t3_mcp: "none" | "allowlist";

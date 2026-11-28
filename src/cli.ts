@@ -17,6 +17,7 @@ import { Argument, Command, Flag } from "effect/cli";
 
 import { land } from "./airlock";
 import { callSandbox, isLive, listRecords, readRecord, recordPath } from "./control";
+import { KVM_DEVICE, QEMU_BINARY, VHOST_VSOCK_DEVICE, hostProbe } from "./runners/kvm";
 import {
   isSlotName,
   leasePath,
@@ -559,6 +560,8 @@ export type DoctorCheck = {
   readonly detail: string;
 };
 
+const kvmProbeDevice = hostProbe.usable;
+
 export const doctor = Effect.gen(function* () {
   const checks: Array<DoctorCheck> = [];
   const add = (name: string, ok: boolean, required: boolean, detail: string) =>
@@ -611,6 +614,27 @@ export const doctor = Effect.gen(function* () {
     "true",
   ]);
   add("user_scope", scope.code === 0, false, scope.code === 0 ? "limits apply" : "limits off");
+  // Optional: only `tier = "kvm"` needs these.
+  const kvmDevice = kvmProbeDevice(KVM_DEVICE);
+  add("kvm", kvmDevice, false, kvmDevice ? KVM_DEVICE : `${KVM_DEVICE} not readable and writable`);
+  const vsock = kvmProbeDevice(VHOST_VSOCK_DEVICE);
+  add(
+    "vhost_vsock",
+    vsock,
+    false,
+    vsock ? VHOST_VSOCK_DEVICE : `${VHOST_VSOCK_DEVICE} not readable and writable`,
+  );
+  const qemu = which(QEMU_BINARY);
+  add("qemu", qemu !== undefined, false, qemu ?? "not found");
+  for (const name of ["qemu-img", "virtiofsd", "socat"]) {
+    const path = which(name);
+    add(
+      name,
+      path !== undefined,
+      false,
+      path ?? (name === "virtiofsd" ? "not found (9p fallback)" : "not found"),
+    );
+  }
   const opencode = existsSync("/usr/lib/opencode/opencode")
     ? "/usr/lib/opencode/opencode"
     : which("opencode");
