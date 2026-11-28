@@ -625,12 +625,28 @@ export const up = (options: UpOptions) => {
           );
         }
 
-        // Boot: wait for the guest relay to dial shim.sock (only when a guest binary is mounted).
+        // Boot: wait for the guest relay to dial shim.sock (only when a guest binary is mounted),
+        // open the spec's port tunnels as live grants, then release the workload.
         if (guestBinary !== undefined) {
           yield* Effect.promise(async () => {
             for (let i = 0; i < 600 && !plane.guestConnected() && child.exitCode === null; i++)
               await Bun.sleep(25);
           });
+          const specPorts = [
+            ...spec.ports.inbound.map((port) => ({ kind: "port_in", port })),
+            ...spec.ports.outbound.map((port) => ({ kind: "port_out", port })),
+          ];
+          for (const { kind, port } of specPorts) {
+            yield* allow({ kind, value: String(port) }).pipe(
+              Effect.catch((error) =>
+                Effect.sync(() =>
+                  console.error(`oc-sandbox: ${kind} ${port} failed: ${String(error)}`),
+                ),
+              ),
+            );
+          }
+          if (!(yield* plane.release()))
+            yield* Effect.sync(() => console.error("oc-sandbox: guest did not confirm start"));
         }
         fields.boot_ms = Date.now() - bootStart;
         const running: SandboxRecord = { ...record, status: "running" };

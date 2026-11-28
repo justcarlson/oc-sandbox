@@ -410,6 +410,8 @@ export type Plane = {
   readonly openPortOut: (port: number) => Effect.Effect<string, PlaneError>;
   readonly openPortIn: (port: number) => Effect.Effect<number, PlaneError>;
   readonly closePort: (dir: "in" | "out", port: number) => Effect.Effect<void>;
+  /** Tell the guest to start the workload. False when the guest does not answer. */
+  readonly release: () => Effect.Effect<boolean>;
   readonly guestConnected: () => boolean;
   readonly deniedCount: () => number;
   readonly stop: () => void;
@@ -537,6 +539,7 @@ export const startPlane = (options: PlaneOptions) =>
       openPortOut,
       openPortIn,
       closePort,
+      release: () => Effect.promise(() => shim.send({ op: "start" })),
       guestConnected: () => shim.connected(),
       deniedCount: () => denied,
       stop: () => {

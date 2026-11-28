@@ -113,6 +113,8 @@ export type TreeEntry = {
   readonly mode: string;
   /** Symlink target, for mode 120000. */
   readonly target?: string;
+  /** The ref deletes this path; `mode` is the old mode. */
+  readonly deleted?: boolean;
 };
 
 export type Tripwire = {
@@ -163,6 +165,8 @@ export const tripwireFor = (entry: TreeEntry): Tripwire["rule"] | undefined => {
   if (base === ".envrc") return "envrc";
   if (base === ".mcp.json") return "mcp_config";
   if (path === ".gitmodules") return "submodules";
+  // Removing a link or a hook is safe; the path rules above still apply to deletions.
+  if (entry.deleted === true) return undefined;
   if (entry.mode === "120000") {
     const target = entry.target ?? "";
     if (target.startsWith("/")) return "escaping_symlink";
@@ -192,9 +196,13 @@ export const changedEntries = (repo: string, base: string, ref: string) =>
     for (let i = 0; i + 1 < fields.length; i += 2) {
       const meta = fields[i] ?? "";
       const path = fields[i + 1] ?? "";
-      const [, mode = "", , object = "", status = ""] = meta.replace(/^:/, "").split(" ");
-      if (status === "D" || path === "") continue;
-      if (mode === "120000") {
+      const [oldMode = "", mode = "", , object = "", status = ""] = meta
+        .replace(/^:/, "")
+        .split(" ");
+      if (path === "") continue;
+      if (status === "D") {
+        entries.push({ path, mode: oldMode, deleted: true });
+      } else if (mode === "120000") {
         const target = yield* git(["cat-file", "blob", object], repo);
         entries.push({ path, mode, target });
       } else {
@@ -202,6 +210,72 @@ export const changedEntries = (repo: string, base: string, ref: string) =>
       }
     }
     return entries;
+  });
+
+type TreeNode = { readonly type: "tree" | "blob" | "link" | "commit"; readonly target?: string };
+
+const MAX_LINK_HOPS = 40;
+
+/**
+ * Whether the symlink at `path` resolves outside the repo or into `.git` when the tree is
+ * checked out. It follows every link on the way, as the kernel does, so `dir -> .` plus
+ * `escape -> dir/../x` is caught even though each target looks safe on its own.
+ */
+export const linkEscapes = (tree: ReadonlyMap<string, TreeNode>, path: string): boolean => {
+  const at = tree.get(path);
+  if (at?.type !== "link") return false;
+  const cur: Array<string> = posix.dirname(path) === "." ? [] : posix.dirname(path).split("/");
+  const queue: Array<string> = [];
+  const pushTarget = (target: string): boolean => {
+    if (target.startsWith("/")) return false;
+    queue.unshift(...target.split("/"));
+    return true;
+  };
+  if (!pushTarget(at.target ?? "")) return true;
+  let hops = 1;
+  while (queue.length > 0) {
+    const part = queue.shift() ?? "";
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (cur.length === 0) return true;
+      cur.pop();
+      continue;
+    }
+    if (part === ".git") return true;
+    const node = tree.get([...cur, part].join("/"));
+    if (node?.type === "link") {
+      hops += 1;
+      if (hops > MAX_LINK_HOPS || !pushTarget(node.target ?? "")) return true;
+      continue;
+    }
+    cur.push(part);
+  }
+  return false;
+};
+
+/** Every symlink in `ref`'s tree that escapes, as `path\0target` keys. */
+const escapingLinks = (repo: string, ref: string) =>
+  Effect.gen(function* () {
+    const raw = yield* git(["ls-tree", "-r", "-t", "-z", "--full-tree", ref], repo);
+    const tree = new Map<string, TreeNode>();
+    const links: Array<{ path: string; object: string }> = [];
+    for (const line of raw.split("\0")) {
+      const tab = line.indexOf("\t");
+      if (tab === -1) continue;
+      const [mode = "", type = "", object = ""] = line.slice(0, tab).split(" ");
+      const path = line.slice(tab + 1);
+      if (mode === "120000") links.push({ path, object });
+      else tree.set(path, { type: type as TreeNode["type"] });
+    }
+    for (const link of links) {
+      const target = yield* git(["cat-file", "blob", link.object], repo);
+      tree.set(link.path, { type: "link", target });
+    }
+    return new Set(
+      links
+        .filter((link) => linkEscapes(tree, link.path))
+        .map((link) => `${link.path}\0${tree.get(link.path)?.target ?? ""}`),
+    );
   });
 
 export type LandResult = {
@@ -310,10 +384,18 @@ export const land = (options: {
       .filter((r) => r !== "");
     const tripwires: Array<Tripwire> = [];
     let changed = 0;
+    // Links that already escaped at the base are the host's own; only new ones trip.
+    const baseEscapes = yield* escapingLinks(options.hostRepo, options.baseCommit);
     for (const ref of refs) {
       const entries = yield* changedEntries(options.hostRepo, options.baseCommit, ref);
       changed += entries.length;
-      tripwires.push(...scanTripwires(entries));
+      const found = scanTripwires(entries);
+      tripwires.push(...found);
+      for (const key of yield* escapingLinks(options.hostRepo, ref)) {
+        const path = key.slice(0, key.indexOf("\0"));
+        if (!baseEscapes.has(key) && !found.some((t) => t.path === path))
+          tripwires.push({ path, rule: "escaping_symlink" });
+      }
     }
     if (tripwires.length > 0 && options.allowTripwires !== true) {
       for (const ref of refs) yield* git(["update-ref", "-d", ref], options.hostRepo);

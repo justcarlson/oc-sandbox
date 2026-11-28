@@ -1,11 +1,19 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 
-import { land, materialize, scanTripwires, tripwireFor } from "../src/airlock";
+import { land, linkEscapes, materialize, scanTripwires, tripwireFor } from "../src/airlock";
 
 const env = {
   ...process.env,
@@ -34,6 +42,8 @@ const hostRepo = () => {
   return { root, repo };
 };
 
+const deleted = (path: string, mode: string) => ({ path, mode, deleted: true });
+
 describe("tripwires", () => {
   it("flags workflows, agent config, envrc, MCP config, submodules and hooks", () => {
     expect(tripwireFor({ path: ".github/workflows/ci.yml", mode: "100644" })).toBe("workflow");
@@ -57,6 +67,33 @@ describe("tripwires", () => {
       "escaping_symlink",
     );
     expect(tripwireFor({ path: "a/link", mode: "120000", target: "../b/file" })).toBeUndefined();
+  });
+
+  it("applies path rules to deletions but not link or hook rules", () => {
+    expect(tripwireFor(deleted(".github/workflows/ci.yml", "100644"))).toBe("workflow");
+    expect(tripwireFor(deleted(".envrc", "100644"))).toBe("envrc");
+    expect(tripwireFor(deleted("a/link", "120000"))).toBeUndefined();
+    expect(tripwireFor(deleted(".husky/pre-commit", "100755"))).toBeUndefined();
+  });
+
+  it("follows link chains through the tree", () => {
+    const tree = new Map([
+      ["dir", { type: "link" as const, target: "." }],
+      ["escape", { type: "link" as const, target: "dir/../outside" }],
+      ["sub", { type: "tree" as const }],
+      ["sub/ok", { type: "link" as const, target: "../dir/README.md" }],
+      ["loop", { type: "link" as const, target: "loop" }],
+      ["gitdir", { type: "link" as const, target: "sub/../.git" }],
+    ]);
+    // Each target alone stays in the tree; together `escape` resolves to `../outside`.
+    expect(tripwireFor({ path: "escape", mode: "120000", target: "dir/../outside" })).toBe(
+      undefined,
+    );
+    expect(linkEscapes(tree, "escape")).toBe(true);
+    expect(linkEscapes(tree, "dir")).toBe(false);
+    expect(linkEscapes(tree, "sub/ok")).toBe(false);
+    expect(linkEscapes(tree, "loop")).toBe(true);
+    expect(linkEscapes(tree, "gitdir")).toBe(true);
   });
 
   it("ignores ordinary files", () => {
@@ -121,6 +158,46 @@ describe("airlock", () => {
       expect(error.reason).toBe("tripwire");
       expect(error.detail).toContain("workflow:.github/workflows/pwn.yml");
       expect(git(repo, "for-each-ref", "refs/sandbox/t2/")).toBe("");
+    }),
+  );
+
+  it.effect("refuses to land the deletion of a protected path", () =>
+    Effect.gen(function* () {
+      const { root, repo } = hostRepo();
+      mkdirSync(join(repo, ".github", "workflows"), { recursive: true });
+      writeFileSync(join(repo, ".github", "workflows", "ci.yml"), "on: push\n");
+      git(repo, "add", ".");
+      git(repo, "commit", "-q", "-m", "ci");
+      const dest = join(root, "ws");
+      const base = yield* materialize(repo, dest);
+      rmSync(join(dest, ".github"), { recursive: true });
+      git(dest, "add", "-A");
+      git(dest, "commit", "-q", "-m", "drop ci");
+      const error = yield* Effect.flip(
+        land({ id: "t3", hostRepo: repo, workspace: dest, baseCommit: base.baseCommit }),
+      );
+      expect(error.reason).toBe("tripwire");
+      expect(error.detail).toContain("workflow:.github/workflows/ci.yml");
+    }),
+  );
+
+  it.effect("refuses a symlink chain that escapes, but keeps the host's own links", () =>
+    Effect.gen(function* () {
+      const { root, repo } = hostRepo();
+      symlinkSync("/usr/share", join(repo, "host-link"));
+      git(repo, "add", ".");
+      git(repo, "commit", "-q", "-m", "host link");
+      const dest = join(root, "ws");
+      const base = yield* materialize(repo, dest);
+      symlinkSync(".", join(dest, "dir"));
+      symlinkSync("dir/../outside", join(dest, "escape"));
+      git(dest, "add", ".");
+      git(dest, "commit", "-q", "-m", "chain");
+      const error = yield* Effect.flip(
+        land({ id: "t4", hostRepo: repo, workspace: dest, baseCommit: base.baseCommit }),
+      );
+      expect(error.reason).toBe("tripwire");
+      expect(error.detail).toBe("escaping_symlink:escape");
     }),
   );
 

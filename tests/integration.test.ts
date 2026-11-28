@@ -155,7 +155,7 @@ describe.skipIf(!userns)("bwrap sandbox", () => {
         "unchanged",
         "sh",
         "-c",
-        `mount --bind "$5" "$5"; mount --make-shared "$5"; ${RO_SCRIPT}; cat "$2/f"; ! touch "$2/w" 2>/dev/null`,
+        `mount -n --bind "$5" "$5"; mount -n --make-shared "$5"; ${RO_SCRIPT}; cat "$2/f"; ! touch "$2/w" 2>/dev/null`,
         "sh",
         join(root, "src"),
         join(run, "live", "data"),
@@ -206,6 +206,64 @@ describe.skipIf(!userns)("bwrap sandbox", () => {
     expect(readFileSync(join(ws, "tool.txt"), "utf8").trim()).toBe("tool-ran");
     expect(readFileSync(join(ws, "where.txt"), "utf8").trim()).toBe("/mnt/live/bin/hello-tool");
   }, 60_000);
+
+  it.skipIf(Bun.which("bash") === null)(
+    "starts the command only after spec mounts and port tunnels are in place",
+    async () => {
+      // Use a freshly built guest relay; `dist/` may not exist yet when tests run in CI.
+      const bin = workdir();
+      const guest = join(bin, "oc-sandbox-guest");
+      const build = Bun.spawnSync(
+        ["bun", "build", "--compile", join(repoRoot, "src/guest-shim.ts"), "--outfile", guest],
+        { stdout: "ignore", stderr: "pipe" },
+      );
+      expect(build.exitCode, build.stderr.toString()).toBe(0);
+      const server = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        socket: {
+          open(socket) {
+            socket.end("pong\n");
+          },
+          data() {},
+        },
+      });
+      const previous = process.env["OC_SANDBOX_GUEST"];
+      process.env["OC_SANDBOX_GUEST"] = guest;
+      try {
+        const ws = workdir();
+        const docs = join(workdir(), "docs");
+        mkdirSync(docs);
+        writeFileSync(join(docs, "input.txt"), "declared\n");
+        // No waiting loop: the files must be there on the first try.
+        const script = [
+          "cat /mnt/live/docs/input.txt > seen.txt 2>&1",
+          `exec 3<>/dev/tcp/127.0.0.1/${server.port} && head -n1 <&3 > port.txt 2>&1`,
+        ].join("\n");
+        const result = await Effect.runPromise(
+          up({
+            spec: spec({
+              workspace: ws,
+              mount: [{ host: docs, as: "docs" }],
+              ports: { outbound: [server.port] },
+            }),
+            baseDir: ws,
+            id: "it-start",
+            command: ["bash", "-c", script],
+            eventsPath: join(ws, ".events"),
+          }),
+        );
+        expect(result.code).toBe(0);
+        expect(readFileSync(join(ws, "seen.txt"), "utf8")).toBe("declared\n");
+        expect(readFileSync(join(ws, "port.txt"), "utf8")).toBe("pong\n");
+      } finally {
+        server.stop(true);
+        if (previous === undefined) delete process.env["OC_SANDBOX_GUEST"];
+        else process.env["OC_SANDBOX_GUEST"] = previous;
+      }
+    },
+    60_000,
+  );
 });
 
 describe.skipIf(!userns)("compiled binaries", () => {

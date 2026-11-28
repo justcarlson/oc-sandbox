@@ -9,6 +9,9 @@
  *   127.0.0.1:18128 -> egress.sock    (outbound: HTTP CONNECT proxy with host DNS + IP guard)
  *   127.0.0.1:18773 -> mcp.sock       (outbound: default-deny MCP filter)
  *   port-in-<N>.sock / port-out-<N>.sock, opened and closed live over shim.sock
+ *
+ * The workload starts only after the host sends `start` over shim.sock, so the spec's mounts
+ * and port tunnels exist before it runs.
  */
 import { join } from "node:path";
 
@@ -26,7 +29,11 @@ export const CONTROL_PORT = 4096;
 export type ShimCommand =
   | { readonly op: "open"; readonly dir: "in" | "out"; readonly port: number }
   | { readonly op: "close"; readonly dir: "in" | "out"; readonly port: number }
-  | { readonly op: "ping" };
+  | { readonly op: "ping" }
+  | { readonly op: "start" };
+
+/** How long the guest waits for the host's `start` before it runs the workload anyway. */
+export const START_TIMEOUT_MS = 60_000;
 
 type Options = {
   readonly sockDir: string;
@@ -68,9 +75,14 @@ export const startGuest = (options: Pick<Options, "sockDir" | "guestDir">) => {
     ),
   );
   const tunnels = new Map<string, Listener>();
+  const { promise: started, resolve: release } = Promise.withResolvers<void>();
 
   const apply = (command: ShimCommand): boolean => {
     if (command.op === "ping") return true;
+    if (command.op === "start") {
+      release();
+      return true;
+    }
     if (!validPort(command.port)) return false;
     const key = `${command.dir}:${command.port}`;
     if (command.op === "close") {
@@ -129,6 +141,8 @@ export const startGuest = (options: Pick<Options, "sockDir" | "guestDir">) => {
 
   return {
     apply,
+    /** Resolves when the host sends `start`. */
+    started,
     stop: () => {
       channelOpen = false;
       for (const listener of listeners) listener.stop();
@@ -145,6 +159,11 @@ const main = async () => {
   }
   const guest = startGuest(parsed);
   if (parsed.command.length === 0) return; // relay only, until killed
+  const released = await Promise.race([
+    guest.started.then(() => true),
+    Bun.sleep(START_TIMEOUT_MS).then(() => false),
+  ]);
+  if (!released) console.error("oc-sandbox-guest: no start from host; running anyway");
   const child = Bun.spawn([...parsed.command], {
     stdio: ["inherit", "inherit", "inherit"],
     env: process.env,
