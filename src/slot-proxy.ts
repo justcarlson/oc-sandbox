@@ -436,10 +436,13 @@ export const waitForUpstreamReady = async (
   }
   let firstOkAt: number | undefined;
   while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
     try {
       const response = await fetch("http://localhost/api/provider", {
         unix: controlSocket,
         headers,
+        signal: AbortSignal.timeout(remaining),
       });
       if (response.status === 200) {
         firstOkAt ??= Date.now();
