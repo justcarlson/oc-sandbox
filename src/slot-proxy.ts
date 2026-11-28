@@ -411,6 +411,58 @@ export const fallbackBase = (slot: string, cwd: string) =>
     : { baseDir: cwd, scratch: false };
 
 /**
+ * Wait until the sandbox's OpenCode server accepts HTTP requests on `controlSocket` and has
+ * populated `/api/provider` (or `emptyGraceMs` has elapsed after the first HTTP 200, for specs
+ * with no configured LLM providers). Prevents T3 from probing the slot before OpenCode finishes
+ * binding 127.0.0.1:4096 and loading its provider catalog.
+ */
+export const waitForUpstreamReady = async (
+  controlSocket: string,
+  sandboxPassword: string | undefined,
+  options: {
+    readonly timeoutMs?: number;
+    readonly intervalMs?: number;
+    readonly emptyGraceMs?: number;
+  } = {},
+): Promise<boolean> => {
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const intervalMs = options.intervalMs ?? 100;
+  const emptyGraceMs = options.emptyGraceMs ?? 2_000;
+  const deadline = Date.now() + timeoutMs;
+  const headers: Record<string, string> = {};
+  if (sandboxPassword !== undefined) {
+    headers["authorization"] =
+      `Basic ${Buffer.from(`opencode:${sandboxPassword}`).toString("base64")}`;
+  }
+  let firstOkAt: number | undefined;
+  while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      const response = await fetch("http://localhost/api/provider", {
+        unix: controlSocket,
+        headers,
+        signal: AbortSignal.timeout(remaining),
+      });
+      if (response.status === 200) {
+        firstOkAt ??= Date.now();
+        try {
+          const parsed = (await response.json()) as { data?: unknown };
+          if (Array.isArray(parsed.data) && parsed.data.length > 0) return true;
+        } catch {
+          return true;
+        }
+        if (Date.now() - firstOkAt >= emptyGraceMs) return true;
+      }
+    } catch {
+      // Socket or guest OpenCode server is still starting up.
+    }
+    await Bun.sleep(intervalMs);
+  }
+  return firstOkAt !== undefined;
+};
+
+/**
  * Serve slot `slot` for T3. When a sandbox holds the slot lease, proxy to it. Otherwise start
  * a default-isolated bwrap sandbox for the current directory and lease the slot to it.
  */
@@ -480,6 +532,16 @@ export const slotServe = (
       });
     }
     const held = lease;
+    const readyUp = yield* Effect.promise(() =>
+      waitForUpstreamReady(held.control_socket, held.sandbox_password),
+    );
+    if (!readyUp) {
+      if (fallback !== undefined) {
+        yield* Fiber.interrupt(fallback);
+        yield* releaseLease(slot, held.sandbox_id);
+      }
+      return yield* new SlotError({ reason: "boot_failed", detail: "opencode_not_ready" });
+    }
     const proxy = startSlotProxy({
       port: flags.port,
       password,

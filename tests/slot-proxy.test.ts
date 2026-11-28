@@ -20,6 +20,7 @@ import {
   sessionPayload,
   slotSpecPath,
   startSlotProxy,
+  waitForUpstreamReady,
   withKeepalive,
 } from "../src/slot-proxy";
 import type { SlotLease } from "../src/spec";
@@ -382,5 +383,34 @@ describe("slot proxy", () => {
     const none = setup("none");
     await post(none.base, none.auth);
     expect(none.seen[0]?.body).toBe(body);
+  });
+
+  it("waits until upstream /api/provider returns 200 with a populated provider list", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-ready-"));
+    const sock = join(dir, "control.sock");
+    let calls = 0;
+    const server = Bun.serve({
+      unix: sock,
+      fetch(req) {
+        if (req.headers.get("authorization") !== header("opencode", "sbx-pw")) {
+          return new Response("unauth", { status: 401 });
+        }
+        calls += 1;
+        if (calls === 1) return new Response("booting", { status: 503 });
+        if (calls === 2) return Response.json({ data: [] });
+        return Response.json({ data: [{ id: "oc-sandbox" }] });
+      },
+    });
+    try {
+      const ok = await waitForUpstreamReady(sock, "sbx-pw", {
+        timeoutMs: 3000,
+        intervalMs: 20,
+        emptyGraceMs: 500,
+      });
+      expect(ok).toBe(true);
+      expect(calls).toBe(3);
+    } finally {
+      server.stop(true);
+    }
   });
 });
