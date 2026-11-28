@@ -18,7 +18,7 @@ import { isSensitivePath } from "./security";
 import { SlotLease } from "./spec";
 import { decodeSpec, loadSpec } from "./spec";
 import { up } from "./supervisor";
-import { exec, isPidAlive, nowIso, runtimeHome, stateHome, which } from "./util";
+import { exec, isPidAlive, runtimeHome, stateHome, which } from "./util";
 
 export class SlotError extends Schema.TaggedError<SlotError>()("SlotError", {
   reason: Schema.Literals([
@@ -246,7 +246,7 @@ export type ProxyTarget = {
 export type ProxyOptions = {
   readonly port: number;
   readonly password: string;
-  readonly target: ProxyTarget;
+  readonly target: ProxyTarget | (() => ProxyTarget);
   readonly keepaliveMs?: number;
 };
 
@@ -276,7 +276,14 @@ export const rewriteMcpRegistration = (body: unknown) => {
 
 export const startSlotProxy = (options: ProxyOptions) => {
   const keepaliveMs = options.keepaliveMs ?? 15_000;
-  const forward = async (request: Request, path: string, body: BodyInit | undefined) => {
+  const resolveTarget =
+    typeof options.target === "function" ? options.target : () => options.target as ProxyTarget;
+  const forward = async (
+    target: ProxyTarget,
+    request: Request,
+    path: string,
+    body: BodyInit | undefined,
+  ) => {
     const headers = new Headers(request.headers);
     for (const name of [
       "host",
@@ -286,16 +293,16 @@ export const startSlotProxy = (options: ProxyOptions) => {
       "transfer-encoding",
     ])
       headers.delete(name);
-    if (options.target.sandboxPassword !== undefined) {
+    if (target.sandboxPassword !== undefined) {
       headers.set(
         "authorization",
-        `Basic ${Buffer.from(`opencode:${options.target.sandboxPassword}`).toString("base64")}`,
+        `Basic ${Buffer.from(`opencode:${target.sandboxPassword}`).toString("base64")}`,
       );
     }
     let upstream: Response;
     try {
       upstream = await fetch(`http://localhost${path}`, {
-        unix: options.target.controlSocket,
+        unix: target.controlSocket,
         method: request.method,
         headers,
         ...(body === undefined ? {} : { body }),
@@ -321,6 +328,7 @@ export const startSlotProxy = (options: ProxyOptions) => {
         headers: { "www-authenticate": 'Basic realm="opencode"' },
       });
     }
+    const target = resolveTarget();
     const url = new URL(request.url);
     let path: string;
     try {
@@ -330,7 +338,7 @@ export const startSlotProxy = (options: ProxyOptions) => {
     }
     const mcp = url.pathname.startsWith("/api/experimental/mcp/");
     if (mcp && (request.method === "PUT" || request.method === "POST")) {
-      if (options.target.t3Mcp === "none") return json(403, { error: "t3_mcp_disabled" });
+      if (target.t3Mcp === "none") return json(403, { error: "t3_mcp_disabled" });
       let parsed: unknown;
       try {
         parsed = JSON.parse(await request.text());
@@ -340,7 +348,7 @@ export const startSlotProxy = (options: ProxyOptions) => {
       const rewrite = rewriteMcpRegistration(parsed);
       if (rewrite === undefined) return json(501, { error: "unsupported_mcp_config" });
       const set = await Effect.runPromise(
-        call(options.target.hostSocket, {
+        call(target.hostSocket, {
           method: "set_mcp_upstream",
           params: rewrite.upstream,
         }).pipe(
@@ -349,7 +357,7 @@ export const startSlotProxy = (options: ProxyOptions) => {
         ),
       );
       if (!set) return json(502, { error: "mcp_gate_unavailable" });
-      return forward(request, path, JSON.stringify(rewrite.body));
+      return forward(target, request, path, JSON.stringify(rewrite.body));
     }
     const body =
       request.method === "GET" || request.method === "HEAD"
@@ -357,18 +365,18 @@ export const startSlotProxy = (options: ProxyOptions) => {
         : await request.arrayBuffer();
     if (
       body !== undefined &&
-      options.target.t3Mcp === "allowlist" &&
+      target.t3Mcp === "allowlist" &&
       SESSION_PATH.test(url.pathname) &&
       /application\/json/i.test(request.headers.get("content-type") ?? "")
     ) {
       try {
         const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
-        return forward(request, path, JSON.stringify(sessionPayload(parsed)));
+        return forward(target, request, path, JSON.stringify(sessionPayload(parsed)));
       } catch {
         // Not JSON after all: forward it unchanged.
       }
     }
-    return forward(request, path, body);
+    return forward(target, request, path, body);
   };
 
   const server = Bun.serve({
@@ -462,9 +470,18 @@ export const waitForUpstreamReady = async (
   return firstOkAt !== undefined;
 };
 
+const leaseToTarget = (lease: SlotLease): ProxyTarget => ({
+  controlSocket: lease.control_socket,
+  hostSocket: lease.host_socket,
+  t3Mcp: lease.t3_mcp,
+  ...(lease.sandbox_password === undefined ? {} : { sandboxPassword: lease.sandbox_password }),
+});
+
 /**
- * Serve slot `slot` for T3. When a sandbox holds the slot lease, proxy to it. Otherwise start
- * a default-isolated bwrap sandbox for the current directory and lease the slot to it.
+ * Serve slot `slot` for T3. On every request, route to whichever live sandbox currently holds the
+ * slot lease (`oc-sandbox up --slot <slot>`). When no external sandbox holds the lease, keep a
+ * lightweight fallback sandbox alive (without taking the slot lease file) so T3's provider and
+ * model probes succeed while `oc-sandbox up --slot <slot>` can claim the slot at any time.
  */
 export const slotServe = (
   slot: string,
@@ -487,9 +504,12 @@ export const slotServe = (
       return yield* new SlotError({ reason: "no_password", detail: "OPENCODE_PASSWORD" });
     }
 
-    let lease = readLease(slot);
+    const existing = readLease(slot);
+    let fallbackTarget: ProxyTarget;
     let fallback: Fiber.Fiber<unknown, unknown> | undefined;
-    if (lease === undefined || !isPidAlive(lease.pid)) {
+    if (existing !== undefined && isPidAlive(existing.pid)) {
+      fallbackTarget = leaseToTarget(existing);
+    } else {
       const cwd = options.cwd ?? process.cwd();
       const specPath = slotSpecPath(cwd);
       const spec =
@@ -498,24 +518,19 @@ export const slotServe = (
           : yield* loadSpec(specPath);
       const base = fallbackBase(slot, cwd);
       if (base.scratch) mkdirSync(base.baseDir, { recursive: true, mode: 0o700 });
-      const ready = Promise.withResolvers<SlotLease>();
+      const ready = Promise.withResolvers<ProxyTarget>();
       fallback = Effect.runFork(
         up({
           spec: base.scratch ? { ...spec, airlock: false } : spec,
           baseDir: base.baseDir,
           slot,
           onReady: (record, _plane, access) => {
-            const next: SlotLease = {
-              slot,
-              sandbox_id: record.id,
-              pid: process.pid,
-              control_socket: record.control_socket,
-              host_socket: record.host_socket,
-              t3_mcp: spec.t3_mcp,
-              leased_at: nowIso(),
-              sandbox_password: access.serverPassword,
-            };
-            void Effect.runPromise(acquireLease(next)).then(ready.resolve, ready.reject);
+            ready.resolve({
+              controlSocket: record.control_socket,
+              hostSocket: record.host_socket,
+              t3Mcp: spec.t3_mcp,
+              sandboxPassword: access.serverPassword,
+            });
           },
         }).pipe(
           Effect.ensuring(
@@ -526,30 +541,24 @@ export const slotServe = (
           ),
         ),
       );
-      lease = yield* Effect.tryPromise({
+      fallbackTarget = yield* Effect.tryPromise({
         try: () => ready.promise,
         catch: (error) => new SlotError({ reason: "boot_failed", detail: String(error) }),
       });
     }
-    const held = lease;
     const readyUp = yield* Effect.promise(() =>
-      waitForUpstreamReady(held.control_socket, held.sandbox_password),
+      waitForUpstreamReady(fallbackTarget.controlSocket, fallbackTarget.sandboxPassword),
     );
     if (!readyUp) {
-      if (fallback !== undefined) {
-        yield* Fiber.interrupt(fallback);
-        yield* releaseLease(slot, held.sandbox_id);
-      }
+      if (fallback !== undefined) yield* Fiber.interrupt(fallback);
       return yield* new SlotError({ reason: "boot_failed", detail: "opencode_not_ready" });
     }
     const proxy = startSlotProxy({
       port: flags.port,
       password,
-      target: {
-        controlSocket: held.control_socket,
-        hostSocket: held.host_socket,
-        t3Mcp: held.t3_mcp,
-        ...(held.sandbox_password === undefined ? {} : { sandboxPassword: held.sandbox_password }),
+      target: () => {
+        const live = readLease(slot);
+        return live !== undefined && isPidAlive(live.pid) ? leaseToTarget(live) : fallbackTarget;
       },
     });
     // T3 waits for this line.
@@ -564,7 +573,6 @@ export const slotServe = (
     proxy.stop();
     if (fallback !== undefined) {
       yield* Fiber.interrupt(fallback);
-      yield* releaseLease(slot, held.sandbox_id);
     }
     return code;
   });

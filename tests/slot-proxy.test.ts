@@ -413,4 +413,35 @@ describe("slot proxy", () => {
       server.stop(true);
     }
   });
+
+  it("routes requests dynamically when a target resolver switches from fallback to a leased sandbox", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-dyn-"));
+    const sockA = join(dir, "a.sock");
+    const sockB = join(dir, "b.sock");
+    const sA = Bun.serve({ unix: sockA, fetch: () => Response.json({ from: "fallback" }) });
+    const sB = Bun.serve({ unix: sockB, fetch: () => Response.json({ from: "leased" }) });
+    let active = {
+      controlSocket: sockA,
+      hostSocket: join(dir, "ha.sock"),
+      t3Mcp: "none" as const,
+      sandboxPassword: "pwA",
+    };
+    const proxy = startSlotProxy({ port: 0, password: "t3pw", target: () => active });
+    try {
+      const auth = { authorization: header("opencode", "t3pw") };
+      const first = (await (
+        await fetch(`http://127.0.0.1:${proxy.port}/api/provider`, { headers: auth })
+      ).json()) as { from: string };
+      expect(first.from).toBe("fallback");
+      active = { ...active, controlSocket: sockB, sandboxPassword: "pwB" };
+      const second = (await (
+        await fetch(`http://127.0.0.1:${proxy.port}/api/provider`, { headers: auth })
+      ).json()) as { from: string };
+      expect(second.from).toBe("leased");
+    } finally {
+      proxy.stop();
+      sA.stop(true);
+      sB.stop(true);
+    }
+  });
 });

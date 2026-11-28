@@ -26,6 +26,7 @@ import {
   slotsDir,
   acquireLease,
   releaseLease,
+  waitForUpstreamReady,
 } from "./slot-proxy";
 import { loadSpec } from "./spec";
 import { SandboxExit, findGuestBinary, up } from "./supervisor";
@@ -218,7 +219,19 @@ const upCommand = Command.make(
         child.unref();
         for (let i = 0; i < 1200; i++) {
           const record = yield* readRecord(id).pipe(Effect.option);
-          if (Option.isSome(record) && record.value.status === "running") return record.value;
+          if (Option.isSome(record) && record.value.status === "running") {
+            if (opts.slot !== undefined) {
+              const lease = readLease(opts.slot);
+              if (lease?.sandbox_id !== id) {
+                yield* Effect.sleep(50);
+                continue;
+              }
+              yield* Effect.promise(() =>
+                waitForUpstreamReady(lease.control_socket, lease.sandbox_password),
+              );
+            }
+            return record.value;
+          }
           if (child.exitCode !== null) {
             return yield* Effect.fail({
               _tag: "UpFailed",
