@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Dependencies and build output are not scanned"
+paths = ['''node_modules/''', '''dist/''', '''bun\.lock''']
