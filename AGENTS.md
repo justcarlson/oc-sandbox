@@ -23,7 +23,7 @@ generic paths such as `/home/user` and `example.com`.
 | `src/live-mounts.ts`                  | Holder namespace and live bind mounts (no restart, no FUSE)              |
 | `src/socket-plane.ts`, `src/relay.ts` | Host UDS plane: LLM, egress CONNECT, MCP filter, ports                   |
 | `src/guest-shim.ts`                   | The in-sandbox relay (`oc-sandbox-guest`)                                |
-| `src/runners/`                        | bwrap and Podman argv builders                                           |
+| `src/runners/`                        | bwrap, Podman and KVM (`kvm.ts`: QEMU, virtiofsd, vsock) argv builders   |
 | `src/supervisor.ts`, `src/control.ts` | Sandbox lifecycle, live grants, `host.sock` control                      |
 | `src/slot-proxy.ts`                   | T3 `opencode-sbx-<N>` slot: lease, auth proxy, SSE keepalive, MCP gate   |
 | `src/telemetry.ts`                    | Wide events (`events.jsonl`) and Prometheus textfiles                    |

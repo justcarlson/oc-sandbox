@@ -4,6 +4,7 @@ import { join, normalize, posix } from "node:path";
 
 import { Effect, Schema } from "effect";
 
+import { GUEST } from "./runners/common";
 import { CommandFailed, execOk } from "./util";
 
 export class AirlockError extends Schema.TaggedError<AirlockError>()("AirlockError", {
@@ -89,7 +90,13 @@ export const materialize = (hostRepo: string, dest: string) =>
       ["init", "-q", "--initial-branch", branch === "HEAD" ? "sandbox" : branch],
       dest,
     ).pipe(Effect.mapError(initFailed));
-    writeFileSync(join(dest, ".git", "objects", "info", "alternates"), `${hostObjects}\n`);
+    // Two lines. The host path serves host-side `land` (and is the workspace's own store when seen
+    // from inside the sandbox, which git skips). The guest path is where the runners mount the
+    // host store read-only; on the host it dangles, and git only warns about it.
+    writeFileSync(
+      join(dest, ".git", "objects", "info", "alternates"),
+      `${hostObjects}\n${GUEST.hostObjects}\n`,
+    );
     yield* git(["update-ref", "HEAD", baseCommit], dest).pipe(Effect.mapError(initFailed));
     yield* git(["reset", "-q"], dest).pipe(Effect.mapError(initFailed));
     yield* git(["config", "user.name", "oc-sandbox"], dest).pipe(Effect.mapError(initFailed));

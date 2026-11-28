@@ -8,10 +8,12 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "@effect/vitest";
 import { Effect, Fiber, Schema } from "effect";
 
+import { land } from "../src/airlock";
 import { call } from "../src/control";
 import { RO_SCRIPT } from "../src/live-mounts";
 import { SandboxSpec } from "../src/spec";
 import { up } from "../src/supervisor";
+import { sandboxPaths } from "../src/util";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const probe = (argv: Array<string>) => {
@@ -261,6 +263,73 @@ describe.skipIf(!userns)("bwrap sandbox", () => {
         if (previous === undefined) delete process.env["OC_SANDBOX_GUEST"];
         else process.env["OC_SANDBOX_GUEST"] = previous;
       }
+    },
+    60_000,
+  );
+
+  it.skipIf(Bun.which("git") === null)(
+    "K2: git add and commit work in a live airlock, and the work still lands",
+    async () => {
+      const identity = {
+        GIT_AUTHOR_NAME: "a",
+        GIT_AUTHOR_EMAIL: "a@example.com",
+        GIT_COMMITTER_NAME: "a",
+        GIT_COMMITTER_EMAIL: "a@example.com",
+      };
+      const git = (cwd: string, ...args: Array<string>) => {
+        const result = Bun.spawnSync(["git", ...args], {
+          cwd,
+          env: { ...process.env, ...identity },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+        return result.stdout.toString().trim();
+      };
+      const repo = workdir();
+      git(repo, "init", "-q", "--initial-branch", "main");
+      writeFileSync(join(repo, "a.txt"), "base\n");
+      git(repo, "add", "a.txt");
+      git(repo, "commit", "-q", "-m", "base");
+      const base = git(repo, "rev-parse", "HEAD");
+      // The sandbox sees the host store read-only; its own `.git/objects` stays writable.
+      const script = [
+        "echo new > b.txt",
+        "git add b.txt > add.txt 2>&1; echo $? > add.rc",
+        "git commit -q -m sandbox-work > commit.txt 2>&1; echo $? > commit.rc",
+        "git log --oneline > log.txt 2>&1",
+        "git cat-file -t HEAD~1 > parent.txt 2>&1",
+        "(echo x > /run/oc-sandbox/host-objects/probe) 2>/dev/null && echo rw > hostro.txt || echo ro > hostro.txt",
+      ].join("\n");
+      const id = "it-airlock";
+      const result = await Effect.runPromise(
+        up({
+          spec: spec({ workspace: repo, airlock: true }),
+          baseDir: repo,
+          id,
+          command: ["sh", "-c", script],
+          eventsPath: join(repo, ".events"),
+        }),
+      );
+      expect(result.code).toBe(0);
+      const work = sandboxPaths(id).workspace;
+      const read = (name: string) => readFileSync(join(work, name), "utf8");
+      expect(read("add.txt"), "git add").not.toContain("Read-only file system");
+      expect(read("add.rc").trim()).toBe("0");
+      expect(read("commit.rc").trim()).toBe("0");
+      expect(read("log.txt")).toContain("sandbox-work");
+      expect(read("log.txt")).toContain("base");
+      expect(read("parent.txt").trim()).toBe("commit");
+      expect(read("hostro.txt").trim()).toBe("ro");
+      const landed = await Effect.runPromise(
+        land({ id, hostRepo: repo, workspace: work, baseCommit: base }),
+      );
+      // The scratch files the script left behind land as a separate uncommitted-work ref.
+      expect(landed.refs).toContain(`refs/sandbox/${id}/main`);
+      expect(git(repo, "log", "--format=%s", `refs/sandbox/${id}/main`).split("\n")).toEqual([
+        "sandbox-work",
+        "base",
+      ]);
     },
     60_000,
   );

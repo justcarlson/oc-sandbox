@@ -23,8 +23,20 @@ import {
   preparePodmanLive,
   umount,
 } from "./live-mounts";
-import { bwrapCommand, userSystemdAvailable } from "./runners/bwrap";
+import { bwrapCommand, cgroupPrefix, userSystemdAvailable } from "./runners/bwrap";
 import { GUEST, prepareRuntime, type RunnerInput } from "./runners/common";
+import {
+  type KvmPlan,
+  kvmExitCode,
+  kvmPlan,
+  kvmPreflight,
+  prepareKvm,
+  qemuArgs,
+  removeOverlay,
+  resolveKvm,
+  startKvmHelpers,
+  terminate,
+} from "./runners/kvm";
 import { ensureImage, podmanArgs } from "./runners/podman";
 import { isBlockedMcpTool, isSensitivePath, isSensitivePort } from "./security";
 import { type Plane, PolicyStore, startPlane } from "./socket-plane";
@@ -84,7 +96,12 @@ export type UpOptions = {
   /** Inherit stdio (for `run`). Otherwise output goes to the sandbox log file. */
   readonly attach?: boolean;
   readonly timeoutMs?: number;
-  readonly onReady?: (record: SandboxRecord, plane: Plane) => void;
+  /** `access.serverPassword` is the sandbox's OpenCode server password. Keep it out of logs. */
+  readonly onReady?: (
+    record: SandboxRecord,
+    plane: Plane,
+    access: { readonly serverPassword: string },
+  ) => void;
   readonly eventsPath?: string;
 };
 
@@ -174,6 +191,12 @@ export const up = (options: UpOptions) => {
     },
     (fields) =>
       Effect.gen(function* () {
+        // Fail before any state exists when `tier = "kvm"` cannot start on this host.
+        if (tier === "kvm") {
+          const problem = kvmPreflight(spec, options.baseDir);
+          if (problem !== undefined)
+            return yield* new SupervisorError({ reason: "unsupported", detail: problem });
+        }
         const paths = sandboxPaths(id);
         const home = homedir();
         const workspaceTarget = resolve(options.baseDir, spec.workspace);
@@ -206,6 +229,9 @@ export const up = (options: UpOptions) => {
           workspaceSource = paths.workspace;
         }
 
+        // The sandbox's own OpenCode server password. It goes into the sandbox env and to `onReady`
+        // only: never into the record, a log or telemetry.
+        const serverPassword = runId();
         const guestBinary = findGuestBinary();
         const opencodeBinary = existsSync(spec.opencode) ? spec.opencode : which("opencode");
         const input: RunnerInput = {
@@ -217,6 +243,7 @@ export const up = (options: UpOptions) => {
           home,
           uid: process.getuid?.() ?? 1000,
           gid: process.getgid?.() ?? 1000,
+          serverPassword,
           ...(materialized === undefined ? {} : { hostObjects: materialized.hostObjects }),
           ...(guestBinary === undefined ? {} : { guestBinary }),
           ...(opencodeBinary === undefined ? {} : { opencodeBinary }),
@@ -234,10 +261,35 @@ export const up = (options: UpOptions) => {
           ...(mcpUrl === undefined ? {} : { mcpUpstream: { url: mcpUrl, headers: {} } }),
         });
 
-        const cgroup = tier === "bwrap" ? yield* userSystemdAvailable() : false;
+        // Podman has its own cgroup flags; bwrap and QEMU run inside a systemd scope when one exists.
+        const cgroup = tier === "podman" ? false : yield* userSystemdAvailable();
         let argv: ReadonlyArray<string>;
+        let kvm: KvmPlan | undefined;
+        let helpers: ReadonlyArray<Subprocess> = [];
         if (tier === "bwrap") {
           argv = bwrapCommand(input, { cgroup });
+        } else if (tier === "kvm") {
+          const config = resolveKvm(spec, options.baseDir);
+          if (config === undefined)
+            return yield* new SupervisorError({
+              reason: "unsupported",
+              detail: "kvm_image_missing",
+            });
+          kvm = kvmPlan(input, config, run);
+          const plan = kvm;
+          yield* prepareKvm(input, plan).pipe(
+            Effect.mapError(
+              (e) => new SupervisorError({ reason: "spawn_failed", detail: e.detail }),
+            ),
+            Effect.tapError(() => removeOverlay(plan)),
+          );
+          helpers = yield* startKvmHelpers(input, plan).pipe(
+            Effect.mapError(
+              (e) => new SupervisorError({ reason: "spawn_failed", detail: e.detail }),
+            ),
+            Effect.tapError(() => removeOverlay(plan)),
+          );
+          argv = [...(cgroup ? cgroupPrefix(id, spec) : []), ...qemuArgs(input, plan)];
         } else {
           yield* preparePodmanLive(paths.live);
           argv = podmanArgs(input, yield* ensureImage(spec));
@@ -256,9 +308,23 @@ export const up = (options: UpOptions) => {
               env: { ...process.env, LANG: "C.UTF-8" },
             }),
           catch: (error) => new SupervisorError({ reason: "spawn_failed", detail: String(error) }),
-        });
+        }).pipe(
+          Effect.tapError(() =>
+            terminate(helpers).pipe(
+              Effect.andThen(
+                Effect.sync(() =>
+                  kvm === undefined ? undefined : rmSync(kvm.overlay, { force: true }),
+                ),
+              ),
+            ),
+          ),
+        );
         const ns: MountNamespace =
-          tier === "bwrap" ? { kind: "bwrap", holderPid: child.pid } : { kind: "podman" };
+          tier === "bwrap"
+            ? { kind: "bwrap", holderPid: child.pid }
+            : tier === "kvm"
+              ? { kind: "kvm" }
+              : { kind: "podman" };
         // Resolved once the holder is in its scope (systemd-run moves the PID after spawn).
         let cgroupPath: string | undefined;
         const resolveCgroup = () => {
@@ -399,6 +465,14 @@ export const up = (options: UpOptions) => {
             let as: string | undefined;
             let extra: Record<string, unknown> = {};
             const port = Number(value);
+
+            // A KVM guest has no live mounts or live port tunnels; see `runners/kvm.ts`.
+            if (
+              tier === "kvm" &&
+              (kind === "mount" || kind === "tool_bin" || kind === "port_in" || kind === "port_out")
+            ) {
+              return yield* deny(kind, value, "unsupported_on_kvm");
+            }
 
             switch (kind) {
               case "mount":
@@ -542,10 +616,13 @@ export const up = (options: UpOptions) => {
 
         let stopRequested = false;
         const exitCode = () =>
-          child.exitCode ??
-          (typeof child.signalCode === "string"
-            ? 128 + (osConstants.signals[child.signalCode] ?? 0)
-            : -1);
+          child.exitCode === null
+            ? typeof child.signalCode === "string"
+              ? 128 + (osConstants.signals[child.signalCode] ?? 0)
+              : -1
+            : tier === "kvm"
+              ? kvmExitCode(child.exitCode)
+              : child.exitCode;
         const stop = () => {
           if (child.exitCode !== null) return;
           child.kill("SIGTERM");
@@ -625,11 +702,14 @@ export const up = (options: UpOptions) => {
           );
         }
 
-        // Boot: wait for the guest relay to dial shim.sock (only when a guest binary is mounted),
-        // open the spec's port tunnels as live grants, then release the workload.
-        if (guestBinary !== undefined) {
+        // Boot: wait for the guest relay to dial shim.sock (only when a guest binary is mounted, or
+        // always for a KVM guest, whose image carries it), open the spec's port tunnels as live
+        // grants, then release the workload. A VM takes longer to boot than a namespace.
+        const guestExpected = tier === "kvm" || guestBinary !== undefined;
+        if (guestExpected) {
+          const attempts = tier === "kvm" ? 4800 : 600;
           yield* Effect.promise(async () => {
-            for (let i = 0; i < 600 && !plane.guestConnected() && child.exitCode === null; i++)
+            for (let i = 0; i < attempts && !plane.guestConnected() && child.exitCode === null; i++)
               await Bun.sleep(25);
           });
           const specPorts = [
@@ -651,10 +731,10 @@ export const up = (options: UpOptions) => {
         fields.boot_ms = Date.now() - bootStart;
         const running: SandboxRecord = { ...record, status: "running" };
         yield* Effect.sync(() => writeRecord(running));
-        options.onReady?.(running, plane);
+        options.onReady?.(running, plane, { serverPassword });
 
         const exited: Effect.Effect<number> = Effect.promise(() => child.exited);
-        const code = yield* (
+        const rawCode = yield* (
           options.timeoutMs === undefined
             ? exited
             : exited.pipe(
@@ -689,14 +769,18 @@ export const up = (options: UpOptions) => {
                 exit_code: exitCode(),
                 mount_count: mounts.size,
                 cgroup_enabled: cgroup ? 1 : 0,
-                guest_connected: guestBinary === undefined ? 0 : 1,
+                guest_connected: guestExpected ? 1 : 0,
                 egress_denied_count: plane.deniedCount(),
               };
               writeRecord({ ...running, status: "exited", exit_code: exitCode() });
+              // QEMU is gone; stop virtiofsd and the socat bridges, then drop the overlay.
+              yield* terminate(helpers);
+              if (kvm !== undefined) yield* removeOverlay(kvm);
               rmSync(paths.root, { recursive: true, force: true });
             }),
           ),
         );
+        const code = tier === "kvm" ? kvmExitCode(rawCode) : rawCode;
         if (stopRequested) {
           (fields as Record<string, unknown>)["outcome"] = "killed";
           return { id, run_id: run, code: exitCode() };

@@ -14,10 +14,11 @@ import { join } from "node:path";
 import { Effect, Fiber, Schema } from "effect";
 
 import { call } from "./control";
+import { isSensitivePath } from "./security";
 import { SlotLease } from "./spec";
 import { decodeSpec, loadSpec } from "./spec";
 import { up } from "./supervisor";
-import { exec, isPidAlive, nowIso, stateHome, which } from "./util";
+import { exec, isPidAlive, nowIso, runtimeHome, stateHome, which } from "./util";
 
 export class SlotError extends Schema.TaggedError<SlotError>()("SlotError", {
   reason: Schema.Literals([
@@ -235,6 +236,11 @@ export type ProxyTarget = {
   /** The sandbox supervisor's `host.sock`, used to set the MCP upstream. */
   readonly hostSocket: string;
   readonly t3Mcp: "none" | "allowlist";
+  /**
+   * The sandbox OpenCode server's own password. T3's `Authorization` is checked here and always
+   * dropped; when this is set, the proxy sends `Basic opencode:<this>` upstream in its place.
+   */
+  readonly sandboxPassword?: string;
 };
 
 export type ProxyOptions = {
@@ -280,6 +286,12 @@ export const startSlotProxy = (options: ProxyOptions) => {
       "transfer-encoding",
     ])
       headers.delete(name);
+    if (options.target.sandboxPassword !== undefined) {
+      headers.set(
+        "authorization",
+        `Basic ${Buffer.from(`opencode:${options.target.sandboxPassword}`).toString("base64")}`,
+      );
+    }
     let upstream: Response;
     try {
       upstream = await fetch(`http://localhost${path}`, {
@@ -389,6 +401,16 @@ export const delegateVersion = () =>
   });
 
 /**
+ * Where a fallback sandbox starts. T3 probes `opencode-sbx-N` from `$HOME` to load
+ * `/api/config/providers`; a sensitive base such as `$HOME` would be denied, and must stay hidden.
+ * So it gets a fresh, empty, private scratch directory and no airlock copy instead.
+ */
+export const fallbackBase = (slot: string, cwd: string) =>
+  isSensitivePath(cwd)
+    ? { baseDir: join(runtimeHome(), `${slot}-scratch-${process.pid}`), scratch: true }
+    : { baseDir: cwd, scratch: false };
+
+/**
  * Serve slot `slot` for T3. When a sandbox holds the slot lease, proxy to it. Otherwise start
  * a default-isolated bwrap sandbox for the current directory and lease the slot to it.
  */
@@ -422,13 +444,15 @@ export const slotServe = (
         specPath === undefined
           ? yield* decodeSpec({ name: slot, workspace: ".", t3_mcp: "none" })
           : yield* loadSpec(specPath);
+      const base = fallbackBase(slot, cwd);
+      if (base.scratch) mkdirSync(base.baseDir, { recursive: true, mode: 0o700 });
       const ready = Promise.withResolvers<SlotLease>();
       fallback = Effect.runFork(
         up({
-          spec,
-          baseDir: cwd,
+          spec: base.scratch ? { ...spec, airlock: false } : spec,
+          baseDir: base.baseDir,
           slot,
-          onReady: (record) => {
+          onReady: (record, _plane, access) => {
             const next: SlotLease = {
               slot,
               sandbox_id: record.id,
@@ -437,10 +461,18 @@ export const slotServe = (
               host_socket: record.host_socket,
               t3_mcp: spec.t3_mcp,
               leased_at: nowIso(),
+              sandbox_password: access.serverPassword,
             };
             void Effect.runPromise(acquireLease(next)).then(ready.resolve, ready.reject);
           },
-        }).pipe(Effect.ensuring(Effect.sync(() => ready.reject(new Error("sandbox exited"))))),
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              ready.reject(new Error("sandbox exited"));
+              if (base.scratch) rmSync(base.baseDir, { recursive: true, force: true });
+            }),
+          ),
+        ),
       );
       lease = yield* Effect.tryPromise({
         try: () => ready.promise,
@@ -455,6 +487,7 @@ export const slotServe = (
         controlSocket: held.control_socket,
         hostSocket: held.host_socket,
         t3Mcp: held.t3_mcp,
+        ...(held.sandbox_password === undefined ? {} : { sandboxPassword: held.sandbox_password }),
       },
     });
     // T3 waits for this line.

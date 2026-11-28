@@ -6,7 +6,7 @@ grant what it needs while it runs (a mount, a port, a domain, a model or an
 MCP tool) and revoke it again, without a restart.
 
 ```text
-host                                   sandbox (bwrap or rootless Podman)
+host                                   sandbox (bwrap, rootless Podman or KVM)
 -----------------------------------    ------------------------------------
 oc-sandbox supervisor                  oc-sandbox-guest (relay)
   host.sock   <- CLI, T3 slot proxy      127.0.0.1:4096  <- control.sock
@@ -21,7 +21,7 @@ oc-sandbox supervisor                  oc-sandbox-guest (relay)
 
 ```sh
 bun install
-bun run src/cli.ts doctor          # check bwrap, user namespaces, cgroups, Podman
+bun run src/cli.ts doctor          # check bwrap, user namespaces, cgroups, Podman, KVM
 bun run src/cli.ts build-guest     # compile the in-sandbox relay
 
 cd ~/projects/app
@@ -62,7 +62,57 @@ memory = "4G"
 cpu_percent = 200
 ```
 
-Add `[image]` to build a rootless Podman image instead of using bwrap.
+Add `[image]` to build a rootless Podman image instead of using bwrap. Set
+`tier = "bwrap" | "podman" | "kvm"` to pick the runner yourself; without it,
+`[image]` or `gui = true` selects Podman, and anything else bwrap.
+
+## KVM tier
+
+`tier = "kvm"` runs the sandbox in a QEMU/KVM microVM, for work that must not
+share a kernel with the host. It is opt-in, and the guest image is yours:
+oc-sandbox ships none.
+
+```toml
+name = "vm"
+tier = "kvm"
+
+[kvm]
+image = "images/base.qcow2" # required, qcow2 or raw
+vcpus = 2 # default
+memory_mb = 4096 # default
+# kernel = "vmlinuz"        # optional direct boot, with initrd = "initrd.img"
+# virtiofsd = "/usr/lib/virtiofsd"
+```
+
+- **Disk.** The base image is never written. Each sandbox gets a qcow2 overlay
+  (`qemu-img create -b`) that `down` removes.
+- **No NIC.** QEMU runs with `-nodefaults -nographic -net none`. The guest
+  reaches the host only through vsock, over the same capability plane as
+  bwrap and Podman: `llm`, `egress` and `mcp` sockets, the Git airlock and the
+  `oc-sandbox-guest` relay are unchanged.
+- **Shares.** The workspace, `/out` and the config directory go in through
+  virtiofsd, with a virtio-9p fallback when `virtiofsd` is missing.
+- **Live grants.** Egress, model and MCP grants work live: they are policy on
+  host sockets. Live mounts, `tool_bin` and port grants do not. virtiofsd and
+  9p export one tree and do not follow a mount made after they start, so the
+  sandbox refuses them (`unsupported`). A spec with `[[mount]]`, `[ports]` or
+  `gui = true` fails at start on this tier.
+- **Teardown.** `down` sends SIGTERM to QEMU and its helpers, SIGKILL after
+  5 s, then removes the overlay.
+- **Limits.** The host vsock port space is shared by all VMs, so oc-sandbox
+  picks a random CID and random ports per sandbox. This hides the bridges
+  from other guests but is not a hard boundary.
+
+The guest image needs Linux with virtio block, vsock, `qemu_fw_cfg` and
+virtiofs or 9p, `socat`, `/run/oc-sandbox/bin/oc-sandbox-guest`, and an init
+that reads `/sys/firmware/qemu_fw_cfg/by_name/opt/oc-sandbox/boot.json/raw`,
+mounts the shares, bridges the vsock ports, runs the command and writes
+`exit_code + 1` to the `isa-debug-exit` port. The manifest format is
+documented in `src/runners/kvm.ts`.
+
+Start fails with a clear error when `[kvm].image` is missing or absent, or
+when `/dev/kvm` or `/dev/vhost-vsock` is not usable. `doctor` reports `kvm`,
+`vhost_vsock`, `qemu`, `qemu-img`, `virtiofsd` and `socat` as optional checks.
 
 ## Guarantees
 

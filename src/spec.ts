@@ -45,6 +45,29 @@ export const LimitsSpec = Schema.Struct({
   ),
 });
 
+/** `tier = "kvm"`: a QEMU/KVM microVM booted from a disposable overlay of a base disk image. */
+export const KvmSpec = Schema.Struct({
+  /** Base qcow2 or raw disk image. It is never written: each sandbox gets a copy-on-write overlay. */
+  image: Schema.optionalKey(Schema.String),
+  vcpus: Schema.Number.pipe(
+    Schema.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 256 })),
+    Schema.withDecodingDefaultKey(Effect.succeed(2)),
+  ),
+  memory_mb: Schema.Number.pipe(
+    Schema.check(Schema.isInt(), Schema.isBetween({ minimum: 128, maximum: 1_048_576 })),
+    Schema.withDecodingDefaultKey(Effect.succeed(4096)),
+  ),
+  /** Direct-boot kernel. Without it QEMU boots the image through firmware. */
+  kernel: Schema.optionalKey(Schema.String),
+  initrd: Schema.optionalKey(Schema.String),
+  /** `virtiofsd` binary. Default: the one on `PATH`; without one, QEMU's built-in 9p is used. */
+  virtiofsd: Schema.optionalKey(Schema.String),
+});
+export type KvmSpec = typeof KvmSpec.Type;
+
+export const Tier = Schema.Literals(["bwrap", "podman", "kvm"]);
+export type Tier = typeof Tier.Type;
+
 export const LlmSpec = Schema.Struct({
   upstream: Schema.String,
   fallback: Schema.optionalKey(Schema.String),
@@ -83,7 +106,9 @@ export const SandboxSpec = Schema.Struct({
   ),
   gui: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
   airlock: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(true))),
+  tier: Schema.optionalKey(Tier),
   image: Schema.optionalKey(ImageSpec),
+  kvm: Schema.optionalKey(KvmSpec),
   limits: Schema.optionalKey(LimitsSpec),
   llm: Schema.optionalKey(LlmSpec),
   mcp: Schema.optionalKey(McpSpec),
@@ -101,9 +126,12 @@ export const SandboxSpec = Schema.Struct({
 });
 export type SandboxSpec = typeof SandboxSpec.Type;
 
-/** The runner a spec selects: Podman when it needs an image or a GUI, else bwrap. */
-export const runnerFor = (spec: SandboxSpec): "bwrap" | "podman" =>
-  spec.image !== undefined || spec.gui ? "podman" : "bwrap";
+/**
+ * The runner a spec selects: an explicit `tier` wins. Otherwise Podman when the spec needs an
+ * image or a GUI, else bwrap. KVM is never chosen automatically.
+ */
+export const runnerFor = (spec: SandboxSpec): Tier =>
+  spec.tier ?? (spec.image !== undefined || spec.gui ? "podman" : "bwrap");
 
 export const GrantKind = Schema.Literals([
   "mount",
@@ -149,6 +177,11 @@ export const SlotLease = Schema.Struct({
   host_socket: Schema.String,
   t3_mcp: Schema.Literals(["none", "allowlist"]),
   leased_at: Schema.String,
+  /**
+   * The sandbox's own OpenCode server password, which the proxy sends upstream. It is not T3's
+   * password. The lease file is `0600`; never print or log a lease.
+   */
+  sandbox_password: Schema.optionalKey(Schema.String),
 });
 export type SlotLease = typeof SlotLease.Type;
 
@@ -179,7 +212,7 @@ export const SandboxRunEvent = Schema.Struct({
   host: HostSlug,
   slot: Token,
   thread_hash: Hash64,
-  tier: Schema.Literals(["bwrap", "podman", "kvm"]),
+  tier: Tier,
   spec_sha256: Hash64,
   started_at: StartedAt,
   duration_ms: Count,
