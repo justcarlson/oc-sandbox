@@ -136,7 +136,7 @@ const supervise = (
       ...(options.id === undefined ? {} : { id: options.id }),
       ...(slot === undefined ? {} : { slot }),
       ...(options.thread === undefined ? {} : { threadId: options.thread }),
-      onReady: (record) => {
+      onReady: (record, _plane, access) => {
         if (slot === undefined) return;
         void Effect.runPromise(
           acquireLease({
@@ -147,6 +147,7 @@ const supervise = (
             host_socket: record.host_socket,
             t3_mcp: spec.t3_mcp,
             leased_at: nowIso(),
+            sandbox_password: access.serverPassword,
           }),
         ).catch((error: unknown) =>
           console.error(`oc-sandbox: slot lease failed: ${JSON.stringify(describeError(error))}`),

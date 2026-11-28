@@ -16,6 +16,12 @@ export const GUEST = {
   config: "/run/oc-sandbox/opencode.json",
   live: "/mnt/live",
   out: "/out",
+  /**
+   * The host object store, read-only. It cannot sit at its host path: that path is the airlock
+   * workspace's own `.git/objects` as the sandbox sees it, and a read-only mount there would
+   * shadow the writable store and make `git add` fail.
+   */
+  hostObjects: "/run/oc-sandbox/host-objects",
 } as const;
 
 export type RunnerInput = {
@@ -30,6 +36,12 @@ export type RunnerInput = {
   readonly hostObjects?: string;
   readonly guestBinary?: string;
   readonly opencodeBinary?: string;
+  /**
+   * Per-sandbox password for the OpenCode server inside the sandbox (`OPENCODE_PASSWORD`). OpenCode
+   * v2 makes up a random one when unset and then rejects every request. Random per sandbox, and
+   * unrelated to the password T3 uses with the slot proxy.
+   */
+  readonly serverPassword?: string;
   /** Command to run; defaults to the spec command. */
   readonly command?: ReadonlyArray<string>;
   readonly home: string;
@@ -54,10 +66,16 @@ export const sandboxEnv = (input: RunnerInput): Record<string, string> => {
     NO_PROXY: "127.0.0.1,localhost",
     no_proxy: "127.0.0.1,localhost",
     OC_SANDBOX_ID: input.id,
+    // OpenCode v2 lists only the sandbox's own models, not its free or Claude Code ones.
+    OPENCODE_DISABLE_FREE_MODELS: "1",
+    OPENCODE_DISABLE_CLAUDE_CODE: "1",
+    OPENCODE_DISABLE_DEFAULT_PLUGINS: "1",
   };
   for (const [name, value] of Object.entries(input.spec.env)) {
     if (!isDeniedEnv(name) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) env[name] = value;
   }
+  // Set last, so a spec cannot choose it. This is the sandbox's own server password, never T3's.
+  if (input.serverPassword !== undefined) env["OPENCODE_PASSWORD"] = input.serverPassword;
   return env;
 };
 
@@ -69,14 +87,20 @@ export const opencodeConfig = (spec: SandboxSpec) => {
     share: "disabled",
   };
   if (spec.llm !== undefined) {
-    config["provider"] = {
+    // OpenCode v2 format: `providers` (plural), `package` and `settings`, plus `policies` that deny
+    // every other provider, so `/api/config/providers` lists only the models the gate allows.
+    config["providers"] = {
       "oc-sandbox": {
-        npm: "@ai-sdk/openai-compatible",
+        package: "@opencode/ai/providers/openai-compatible",
         name: "oc-sandbox",
-        options: { baseURL: "http://127.0.0.1:18080/v1", apiKey: "sandbox" },
+        settings: { baseURL: "http://127.0.0.1:18080/v1", apiKey: "sandbox" },
         models: Object.fromEntries(spec.llm.models.map((model) => [model, { name: model }])),
       },
     };
+    config["policies"] = [
+      { action: "provider.use", resource: "*", effect: "deny" },
+      { action: "provider.use", resource: "oc-sandbox", effect: "allow" },
+    ];
     const first = spec.llm.models[0];
     if (first !== undefined) config["model"] = `oc-sandbox/${first}`;
   }

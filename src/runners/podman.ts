@@ -82,7 +82,7 @@ export const podmanArgs = (input: RunnerInput, image: string): ReadonlyArray<str
     `--workdir=${input.workspaceTarget}`,
   ];
   if (input.hostObjects !== undefined)
-    args.push(`--volume=${input.hostObjects}:${input.hostObjects}:ro`);
+    args.push(`--volume=${input.hostObjects}:${GUEST.hostObjects}:ro`);
   if (input.guestBinary !== undefined)
     args.push(`--volume=${input.guestBinary}:${GUEST.guestBinary}:ro`);
   if (input.opencodeBinary !== undefined)

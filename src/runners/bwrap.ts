@@ -77,7 +77,7 @@ export const bwrapArgs = (input: RunnerInput): ReadonlyArray<string> => {
     join(input.home, ".local", "share"),
   );
   args.push("--bind", input.workspaceSource, input.workspaceTarget);
-  if (input.hostObjects !== undefined) args.push("--ro-bind", input.hostObjects, input.hostObjects);
+  if (input.hostObjects !== undefined) args.push("--ro-bind", input.hostObjects, GUEST.hostObjects);
   args.push("--bind", paths.live, GUEST.live);
   args.push("--bind", paths.out, GUEST.out);
   args.push("--ro-bind", paths.sockDir, GUEST.sockDir);

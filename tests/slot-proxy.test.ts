@@ -1,5 +1,5 @@
 import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,6 +10,7 @@ import { call } from "../src/control";
 import {
   acquireLease,
   authorized,
+  fallbackBase,
   parseServeFlags,
   readLease,
   releaseLease,
@@ -159,6 +160,15 @@ describe("keepalive", () => {
 });
 
 describe("session grants and fallback spec", () => {
+  it("K5: a sensitive base gets a private scratch dir, a safe one is kept", () => {
+    const home = fallbackBase("opencode-sbx-1", homedir());
+    expect(home.scratch).toBe(true);
+    expect(home.baseDir).not.toBe(homedir());
+    expect(home.baseDir).toContain(`opencode-sbx-1-scratch-${process.pid}`);
+    const safe = mkdtempSync(join(tmpdir(), "oc-sbx-base-"));
+    expect(fallbackBase("opencode-sbx-1", safe)).toEqual({ baseDir: safe, scratch: false });
+  });
+
   it("shortens whole-server grants the same way as MCP paths", () => {
     const long = `t3-code-${"x".repeat(80)}`;
     expect(
@@ -234,7 +244,7 @@ describe("slot proxy", () => {
     for (const stop of stops.splice(0)) stop();
   });
 
-  const setup = (t3Mcp: "none" | "allowlist") => {
+  const setup = (t3Mcp: "none" | "allowlist", sandboxPassword?: string) => {
     const dir = mkdtempSync(join(tmpdir(), "oc-sbx-proxy-"));
     const controlSocket = join(dir, "control.sock");
     const hostSocket = join(dir, "host.sock");
@@ -272,7 +282,12 @@ describe("slot proxy", () => {
     const proxy = startSlotProxy({
       port: 0,
       password: "pw",
-      target: { controlSocket, hostSocket, t3Mcp },
+      target: {
+        controlSocket,
+        hostSocket,
+        t3Mcp,
+        ...(sandboxPassword === undefined ? {} : { sandboxPassword }),
+      },
       keepaliveMs: 50,
     });
     stops.push(
@@ -291,6 +306,15 @@ describe("slot proxy", () => {
     const response = await fetch(`${base}/session`, { headers: auth });
     expect(response.status).toBe(200);
     expect(seen[0]).toMatchObject({ method: "GET", path: "/session", auth: null });
+  });
+
+  it("K3: swaps T3's password for the sandbox's own one upstream", async () => {
+    const { base, auth, seen } = setup("none", "sandbox-secret");
+    expect((await fetch(`${base}/session`)).status).toBe(401);
+    expect((await fetch(`${base}/session`, { headers: auth })).status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.auth).toBe(header("opencode", "sandbox-secret"));
+    expect(seen[0]?.auth).not.toContain(Buffer.from("opencode:pw").toString("base64"));
   });
 
   it("keeps SSE alive", async () => {

@@ -306,17 +306,40 @@ describe("kvm bridges, manifest and identity", () => {
       { tag: "ws", target: "/home/user/app", mode: "rw" },
       { tag: "out", target: "/out", mode: "rw" },
       { tag: "cfg", target: "/run/oc-sandbox/cfg", mode: "ro" },
-      { tag: "host", target: "/repo/.git/objects", mode: "ro" },
+      { tag: "host", target: "/run/oc-sandbox/host-objects", mode: "ro" },
     ]);
     expect(manifest.env["OPENCODE_CONFIG"]).toBe("/run/oc-sandbox/cfg/opencode.json");
     expect(manifest.env["HTTPS_PROXY"]).toBe("http://127.0.0.1:18128");
     expect(manifest.vsock).toMatchObject({
       host_cid: 2,
       guest_cid: plan.cid,
-      control_port: 4096,
       ports: { shim: plan.ports.shim, llm: plan.ports.llm },
     });
     expect(manifest.vsock.ports).not.toHaveProperty("control");
+  });
+
+  it("K1: the guest listens on the vsock port the host bridge dials", () => {
+    const input = inputFor();
+    const plan = planFor(input);
+    const manifest = bootManifest(input, plan);
+    expect(manifest.vsock.control_port).toBe(plan.ports.control);
+    expect(manifest.vsock.control_port).not.toBe(4096);
+    const control = bridgeArgs(input, plan)[4];
+    expect(control?.at(-1)).toBe(`VSOCK-CONNECT:${plan.cid}:${manifest.vsock.control_port}`);
+  });
+
+  it("K2: the host object store is mounted away from the workspace's own .git/objects", () => {
+    const input = inputFor({}, { hostObjects: "/home/user/app/.git/objects" });
+    const plan = planFor(input);
+    const host = plan.shares.find((share) => share.tag === "host");
+    expect(host).toMatchObject({
+      source: "/home/user/app/.git/objects",
+      target: "/run/oc-sandbox/host-objects",
+      mode: "ro",
+    });
+    expect(plan.shares.map((share) => share.target)).not.toContain(
+      `${input.workspaceTarget}/.git/objects`,
+    );
   });
 
   it("derives a distinct CID and unguessable vsock ports per sandbox", () => {

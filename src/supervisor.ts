@@ -96,7 +96,12 @@ export type UpOptions = {
   /** Inherit stdio (for `run`). Otherwise output goes to the sandbox log file. */
   readonly attach?: boolean;
   readonly timeoutMs?: number;
-  readonly onReady?: (record: SandboxRecord, plane: Plane) => void;
+  /** `access.serverPassword` is the sandbox's OpenCode server password. Keep it out of logs. */
+  readonly onReady?: (
+    record: SandboxRecord,
+    plane: Plane,
+    access: { readonly serverPassword: string },
+  ) => void;
   readonly eventsPath?: string;
 };
 
@@ -224,6 +229,9 @@ export const up = (options: UpOptions) => {
           workspaceSource = paths.workspace;
         }
 
+        // The sandbox's own OpenCode server password. It goes into the sandbox env and to `onReady`
+        // only: never into the record, a log or telemetry.
+        const serverPassword = runId();
         const guestBinary = findGuestBinary();
         const opencodeBinary = existsSync(spec.opencode) ? spec.opencode : which("opencode");
         const input: RunnerInput = {
@@ -235,6 +243,7 @@ export const up = (options: UpOptions) => {
           home,
           uid: process.getuid?.() ?? 1000,
           gid: process.getgid?.() ?? 1000,
+          serverPassword,
           ...(materialized === undefined ? {} : { hostObjects: materialized.hostObjects }),
           ...(guestBinary === undefined ? {} : { guestBinary }),
           ...(opencodeBinary === undefined ? {} : { opencodeBinary }),
@@ -722,7 +731,7 @@ export const up = (options: UpOptions) => {
         fields.boot_ms = Date.now() - bootStart;
         const running: SandboxRecord = { ...record, status: "running" };
         yield* Effect.sync(() => writeRecord(running));
-        options.onReady?.(running, plane);
+        options.onReady?.(running, plane, { serverPassword });
 
         const exited: Effect.Effect<number> = Effect.promise(() => child.exited);
         const rawCode = yield* (

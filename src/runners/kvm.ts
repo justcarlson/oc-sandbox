@@ -211,7 +211,7 @@ export const kvmPlan = (
     shares.push({
       tag: "host",
       source: input.hostObjects,
-      target: input.hostObjects,
+      target: GUEST.hostObjects,
       mode: "ro",
     });
   const virtiofsd =
@@ -385,7 +385,11 @@ export type BootManifest = {
     readonly guest_cid: number;
     /** Guest dials these host ports, each bridged to the matching UNIX socket under `sock_dir`. */
     readonly ports: Omit<KvmPorts, "control">;
-    /** Host dials this guest port, bridged to `guest_dir/control.sock`. */
+    /**
+     * The guest vsock port the host dials (`bridgeArgs` uses the same `plan.ports.control`). The
+     * guest bridges it to `guest_dir/control.sock`, which the relay forwards to the workload's
+     * local TCP port (`KVM_CONTROL_GUEST_PORT`, 4096).
+     */
     readonly control_port: number;
     readonly sock_dir: string;
     readonly guest_dir: string;
@@ -419,7 +423,7 @@ export const bootManifest = (input: RunnerInput, plan: KvmPlan): BootManifest =>
       host_cid: HOST_CID,
       guest_cid: plan.cid,
       ports: guestDialed,
-      control_port: KVM_CONTROL_GUEST_PORT,
+      control_port: plan.ports.control,
       sock_dir: GUEST.sockDir,
       guest_dir: GUEST.guestDir,
     },

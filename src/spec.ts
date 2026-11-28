@@ -177,6 +177,11 @@ export const SlotLease = Schema.Struct({
   host_socket: Schema.String,
   t3_mcp: Schema.Literals(["none", "allowlist"]),
   leased_at: Schema.String,
+  /**
+   * The sandbox's own OpenCode server password, which the proxy sends upstream. It is not T3's
+   * password. The lease file is `0600`; never print or log a lease.
+   */
+  sandbox_password: Schema.optionalKey(Schema.String),
 });
 export type SlotLease = typeof SlotLease.Type;
 
