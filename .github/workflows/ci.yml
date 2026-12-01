@@ -2,8 +2,7 @@ name: ci
 
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,11 +12,59 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # One job, named ci-ok: one VM boot, one checkout. Hosted runner only:
+  # this repository is public, so it never runs on a self-hosted runner.
   ci-ok:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: PR body has Summary, Evidence and Merge Danger
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          body = os.environ.get("PR_BODY", "").replace("\r\n", "\n")
+          # Headings inside fenced blocks do not count.
+          text = re.sub(
+              r"(?ms)^ {0,3}(```|~~~).*?^ {0,3}\1[^\n]*$",
+              lambda m: re.sub(r"(?m)^#", " ", m.group(0)),
+              body,
+          )
+          wanted = ["Summary", "Evidence", "Merge Danger"]
+          errors = []
+          if [h for h in re.findall(r"(?m)^## +(.+?)\s*$", text) if h in wanted] != wanted:
+              errors.append("Use ## Summary, ## Evidence and ## Merge Danger, once each and in that order.")
+          if not body.lstrip().startswith("## Summary"):
+              errors.append("Start the body at ## Summary, with no preamble.")
+
+          def section(name):
+              m = re.search(rf"(?ms)^## +{re.escape(name)}\s*$(.*?)(?=^## |\Z)", text)
+              return m.group(1) if m else ""
+
+          summary = section("Summary")
+          if not re.search(r"(?m)^ {0,3}(```|~~~)", summary) and "![" not in summary:
+              errors.append("Summary needs a visual: a fenced block or an image.")
+          evidence = section("Evidence")
+          for label in ("Before", "After"):
+              m = re.search(rf"(?s)\*\*{label}:\*\*(.*?)(?=\*\*(?:Before|After):\*\*|\Z)", evidence)
+              if not m or not m.group(1).strip():
+                  errors.append(f"Evidence needs a filled **{label}:** line.")
+          danger = section("Merge Danger")
+          if not re.search(r"\*\*Door:\*\* *(one|two)-way\b", danger, re.I):
+              errors.append("Merge Danger needs **Door:** one-way or two-way.")
+          if not re.search(r"\*\*Blast Radius:\*\* *\S", danger):
+              errors.append("Merge Danger needs a filled **Blast Radius:** line.")
+          for e in errors:
+              print(f"::error title=PR body::{e}")
+          sys.exit(1 if errors else 0)
+          PY
 
       - uses: oven-sh/setup-bun@v2
         with:

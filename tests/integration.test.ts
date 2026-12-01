@@ -1,4 +1,5 @@
-// Real Linux integration: bwrap, the live-mount holder namespace and compiled binaries.
+// Real Linux integration: bwrap and the live-mount holder namespace.
+// Compiled-binary builds are covered by `build:smoke` in `bun run ci`.
 // Skips as a whole when bwrap or unprivileged user namespaces are not available.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -333,27 +334,4 @@ describe.skipIf(!userns)("bwrap sandbox", () => {
     },
     60_000,
   );
-});
-
-describe.skipIf(!userns)("compiled binaries", () => {
-  it("builds oc-sandbox and oc-sandbox-guest with bun build --compile", () => {
-    const out = workdir();
-    for (const [entry, name] of [
-      ["src/cli.ts", "oc-sandbox"],
-      ["src/guest-shim.ts", "oc-sandbox-guest"],
-    ] as const) {
-      const outfile = join(out, name);
-      const build = Bun.spawnSync(
-        ["bun", "build", "--compile", join(repoRoot, entry), "--outfile", outfile],
-        {
-          stdout: "pipe",
-          stderr: "pipe",
-        },
-      );
-      expect(build.exitCode, build.stderr.toString()).toBe(0);
-      const version = Bun.spawnSync([outfile, "--version"], { stdout: "pipe" });
-      expect(version.exitCode).toBe(0);
-      expect(version.stdout.toString()).toContain("0.1.0");
-    }
-  }, 180_000);
 });
