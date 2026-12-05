@@ -6,8 +6,12 @@ generic paths such as `/home/user` and `example.com`.
 
 ## Stack
 
-- Bun 1.4.5, TypeScript, Effect 4.1.7 (`effect`, `effect/cli`,
-  `@effect/platform-bun`, `@effect/vitest`), all pinned exactly.
+- Bun 1.4.5, TypeScript, `effect@latest` (`effect`, `effect/cli`,
+  `effect/ui*` for any UI, `@effect/platform-bun`, `@effect/vitest`).
+  `package.json` pins exact, aligned versions.
+- Before you write Effect code, read `node_modules/effect/AGENTS.md`
+  completely. For UI, also read `node_modules/effect/ai-docs/src/90_ui/`.
+  Search `node_modules/effect/src` when you need more.
 - Errors are `Schema.TaggedError` classes with a `reason` literal. Recover
   with `Effect.catch` / `Effect.catchTag`.
 - No runtime dependencies beyond Effect. Use Bun APIs (`Bun.spawn`,
