@@ -33,6 +33,12 @@ describe("sensitive paths", () => {
       "/home/user/.t3/userdata/statev2.sqlite-wal",
       "/home/user/.config/gws-work/token.json",
       "/home/user/.aws/credentials",
+      "/home/user/.config/telemetry",
+      "/home/user/.config/telemetry/token.json",
+      "/home/user/.config/cua-driver",
+      "/home/user/.config/cua-driver/config.json",
+      "/home/user/.cache/cua-driver",
+      "/home/user/.cache/cua-driver/sessions/a/state.json",
     ]) {
       expect(isSensitivePath(path, { home }), path).toBe(true);
     }
