@@ -444,4 +444,45 @@ describe("slot proxy", () => {
       sB.stop(true);
     }
   });
+
+  it("points an unknown directory at an idle fallback workspace, and leaves a leased one exact", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-dir-"));
+    const controlSocket = join(dir, "control.sock");
+    // Like OpenCode: any directory other than its workspace is a LocationNotFoundError.
+    const sandbox = Bun.serve({
+      unix: controlSocket,
+      fetch: (request) =>
+        (new URL(request.url).searchParams.get("directory") ??
+          request.headers.get("x-opencode-directory") ??
+          "/home/user/workspace") === "/home/user/workspace"
+          ? Response.json({ ok: true })
+          : Response.json({ name: "LocationNotFoundError" }, { status: 404 }),
+    });
+    const target = { controlSocket, hostSocket: join(dir, "host.sock"), t3Mcp: "none" as const };
+    const idle = startSlotProxy({
+      port: 0,
+      password: "pw",
+      target: { ...target, fallbackDirectory: "/home/user/workspace" },
+    });
+    const leased = startSlotProxy({ port: 0, password: "pw", target });
+    const authorization = header("opencode", "pw");
+    const elsewhere = "/home/user/elsewhere";
+    try {
+      for (const [query, headers] of [
+        [`?directory=${encodeURIComponent(elsewhere)}`, {}],
+        ["", { "x-opencode-directory": elsewhere }],
+      ] as const) {
+        const ask = (port: number) =>
+          fetch(`http://127.0.0.1:${port}/api/session${query}`, {
+            headers: { authorization, ...headers },
+          });
+        expect((await ask(idle.port)).status).toBe(200);
+        expect((await ask(leased.port)).status).toBe(404);
+      }
+    } finally {
+      idle.stop();
+      leased.stop();
+      sandbox.stop(true);
+    }
+  });
 });
