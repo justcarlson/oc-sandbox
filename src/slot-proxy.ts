@@ -263,6 +263,13 @@ export type ProxyTarget = {
    * dropped; when this is set, the proxy sends `Basic opencode:<this>` upstream in its place.
    */
   readonly sandboxPassword?: string;
+  /**
+   * Set only for an idle fallback sandbox. It has one scratch workspace, so a `directory` query
+   * parameter or `x-opencode-directory` header T3 sends for some other project is pointed here
+   * instead of failing with `LocationNotFoundError`. A leased sandbox leaves it unset: its
+   * directory routing stays exact.
+   */
+  readonly fallbackDirectory?: string;
 };
 
 export type ProxyOptions = {
@@ -315,6 +322,9 @@ export const startSlotProxy = (options: ProxyOptions) => {
       "transfer-encoding",
     ])
       headers.delete(name);
+    if (target.fallbackDirectory !== undefined && headers.has("x-opencode-directory")) {
+      headers.set("x-opencode-directory", encodeURIComponent(target.fallbackDirectory));
+    }
     if (target.sandboxPassword !== undefined) {
       headers.set(
         "authorization",
@@ -356,6 +366,11 @@ export const startSlotProxy = (options: ProxyOptions) => {
     }
     const target = resolveTarget();
     const url = new URL(request.url);
+    if (target.fallbackDirectory !== undefined) {
+      for (const param of ["directory", "location[directory]"]) {
+        if (url.searchParams.has(param)) url.searchParams.set(param, target.fallbackDirectory);
+      }
+    }
     let path: string;
     try {
       path = `${requestPath(url.pathname)}${url.search}`;
@@ -556,6 +571,7 @@ export const slotServe = (
               hostSocket: record.host_socket,
               t3Mcp: spec.t3_mcp,
               sandboxPassword: access.serverPassword,
+              fallbackDirectory: record.workspace_target,
             });
           },
         }).pipe(

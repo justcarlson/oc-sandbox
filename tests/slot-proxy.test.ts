@@ -444,4 +444,52 @@ describe("slot proxy", () => {
       sB.stop(true);
     }
   });
+
+  it("points an unknown directory at an idle fallback workspace, and leaves a leased one exact", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-dir-"));
+    const controlSocket = join(dir, "control.sock");
+    // Like OpenCode: any directory other than its workspace is a LocationNotFoundError.
+    const workspace = "/home/user/work%20space";
+    const sandbox = Bun.serve({
+      unix: controlSocket,
+      fetch: (request) => {
+        const q = new URL(request.url).searchParams;
+        const hdr = request.headers.get("x-opencode-directory");
+        const reqDir =
+          q.get("location[directory]") ??
+          q.get("directory") ??
+          (hdr === null ? workspace : decodeURIComponent(hdr));
+        return reqDir === workspace
+          ? Response.json({ ok: true })
+          : Response.json({ name: "LocationNotFoundError" }, { status: 404 });
+      },
+    });
+    const target = { controlSocket, hostSocket: join(dir, "host.sock"), t3Mcp: "none" as const };
+    const idle = startSlotProxy({
+      port: 0,
+      password: "pw",
+      target: { ...target, fallbackDirectory: workspace },
+    });
+    const leased = startSlotProxy({ port: 0, password: "pw", target });
+    const authorization = header("opencode", "pw");
+    const elsewhere = "/home/user/elsewhere";
+    try {
+      for (const [query, headers] of [
+        [`?directory=${encodeURIComponent(elsewhere)}`, {}],
+        [`?location[directory]=${encodeURIComponent(elsewhere)}`, {}],
+        ["", { "x-opencode-directory": encodeURIComponent(elsewhere) }],
+      ] as const) {
+        const ask = (port: number) =>
+          fetch(`http://127.0.0.1:${port}/api/session${query}`, {
+            headers: { authorization, ...headers },
+          });
+        expect((await ask(idle.port)).status).toBe(200);
+        expect((await ask(leased.port)).status).toBe(404);
+      }
+    } finally {
+      idle.stop();
+      leased.stop();
+      sandbox.stop(true);
+    }
+  });
 });
