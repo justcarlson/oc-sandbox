@@ -323,7 +323,7 @@ export const startSlotProxy = (options: ProxyOptions) => {
     ])
       headers.delete(name);
     if (target.fallbackDirectory !== undefined && headers.has("x-opencode-directory")) {
-      headers.set("x-opencode-directory", target.fallbackDirectory);
+      headers.set("x-opencode-directory", encodeURIComponent(target.fallbackDirectory));
     }
     if (target.sandboxPassword !== undefined) {
       headers.set(
@@ -366,8 +366,10 @@ export const startSlotProxy = (options: ProxyOptions) => {
     }
     const target = resolveTarget();
     const url = new URL(request.url);
-    if (target.fallbackDirectory !== undefined && url.searchParams.has("directory")) {
-      url.searchParams.set("directory", target.fallbackDirectory);
+    if (target.fallbackDirectory !== undefined) {
+      for (const param of ["directory", "location[directory]"]) {
+        if (url.searchParams.has(param)) url.searchParams.set(param, target.fallbackDirectory);
+      }
     }
     let path: string;
     try {
