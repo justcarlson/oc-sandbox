@@ -10,7 +10,7 @@ import { Effect, Schema } from "effect";
  * Host paths that no sandbox may mount or read, relative to `$HOME`.
  * A trailing `*` matches any suffix in the last segment.
  */
-export const SENSITIVE_PATHS: ReadonlyArray<string> = [
+const SENSITIVE_PATHS: ReadonlyArray<string> = [
   "~/.ssh",
   "~/.gnupg",
   "~/.local/share/keyrings",
@@ -47,14 +47,14 @@ export const SENSITIVE_PATHS: ReadonlyArray<string> = [
 ];
 
 /** Extra sensitive paths from `OC_SANDBOX_DENY_PATHS` (colon-separated, `~/` allowed). */
-export const extraSensitivePaths = (env: NodeJS.ProcessEnv = process.env): ReadonlyArray<string> =>
+const extraSensitivePaths = (env: NodeJS.ProcessEnv = process.env): ReadonlyArray<string> =>
   (env["OC_SANDBOX_DENY_PATHS"] ?? "").split(":").filter((entry) => entry !== "");
 
 /** Host ports a sandbox may never reach: SSH, T3 Code, the host OpenCode, Proxmox. */
-export const SENSITIVE_PORTS: ReadonlyArray<number> = [22, 3773, 4096, 8006];
+const SENSITIVE_PORTS: ReadonlyArray<number> = [22, 3773, 4096, 8006];
 
 /** MCP tools that would let an agent escape its sandbox. A trailing `*` is a prefix match. */
-export const BLOCKED_MCP_TOOLS: ReadonlyArray<string> = [
+const BLOCKED_MCP_TOOLS: ReadonlyArray<string> = [
   "delegate_task",
   "t3_thread_*",
   "create_threads",
@@ -66,8 +66,10 @@ export const BLOCKED_MCP_TOOLS: ReadonlyArray<string> = [
   "pull_request_merge",
 ];
 
-const expandHome = (pattern: string, home: string) =>
-  pattern === "~" ? home : pattern.startsWith("~/") ? `${home}/${pattern.slice(2)}` : pattern;
+const expandHome = (pattern: string, home: string) => {
+  if (pattern === "~") return home;
+  return pattern.startsWith("~/") ? `${home}/${pattern.slice(2)}` : pattern;
+};
 
 const realOrSelf = (path: string) => {
   // Resolve symlinks where the path exists, so a link to ~/.ssh is caught too.
@@ -173,7 +175,7 @@ const cidr = (text: string): Cidr => {
 };
 
 /** Networks the egress proxy never connects to, checked after host DNS resolution. */
-export const BLOCKED_CIDRS: ReadonlyArray<string> = [
+const BLOCKED_CIDRS: ReadonlyArray<string> = [
   "0.0.0.0/8",
   "127.0.0.0/8",
   "10.0.0.0/8",
@@ -265,7 +267,7 @@ export const checkEgress = (
   });
 
 /** Environment variables never passed into a sandbox. */
-export const DENIED_ENV: ReadonlyArray<RegExp> = [
+const DENIED_ENV: ReadonlyArray<RegExp> = [
   /^ANTHROPIC_/,
   /^OPENAI_/,
   /^CLAUDE_CODE_/,
