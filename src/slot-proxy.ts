@@ -18,9 +18,18 @@ import { isSensitivePath } from "./security";
 import { SlotLease } from "./spec";
 import { decodeSpec, loadSpec } from "./spec";
 import { up } from "./supervisor";
-import { exec, isPidAlive, runtimeHome, stateHome, which } from "./util";
+import {
+  basicAuth,
+  exec,
+  isPidAlive,
+  isRecord,
+  parseJson,
+  runtimeHome,
+  stateHome,
+  which,
+} from "./util";
 
-export class SlotError extends Schema.TaggedError<SlotError>()("SlotError", {
+class SlotError extends Schema.TaggedError<SlotError>()("SlotError", {
   reason: Schema.Literals([
     "bad_slot",
     "busy",
@@ -109,15 +118,12 @@ export const requestPath = (path: string) =>
  * server name the same way as `requestPath`, so the grant matches the registered server.
  */
 export const sessionPayload = (payload: unknown): unknown => {
-  if (typeof payload !== "object" || payload === null) return payload;
-  const permissions = (payload as { permissions?: unknown }).permissions;
-  if (!Array.isArray(permissions)) return payload;
+  if (!isRecord(payload) || !Array.isArray(payload["permissions"])) return payload;
   return {
     ...payload,
-    permissions: permissions.map((rule: unknown) => {
-      if (typeof rule !== "object" || rule === null) return rule;
-      const action = (rule as { action?: unknown }).action;
-      if (typeof action !== "string" || !action.endsWith("_*")) return rule;
+    permissions: payload["permissions"].map((rule: unknown) => {
+      const action = isRecord(rule) ? rule["action"] : undefined;
+      if (!isRecord(rule) || typeof action !== "string" || !action.endsWith("_*")) return rule;
       return { ...rule, action: `${serverName(action.slice(0, -2))}_*` };
     }),
   };
@@ -190,31 +196,31 @@ export const withKeepalive = (
   options: { readonly shouldClose?: () => boolean } = {},
 ) => {
   const reader = body.getReader();
+  const decoder = new TextDecoder();
   let boundary = true;
   let tail = "";
   let timer: ReturnType<typeof setInterval> | undefined;
+  // Set once the output stream is closed, errored or cancelled: nothing may touch `controller` after.
+  let finished = false;
+  const finish = (action?: () => void) => {
+    if (finished) return;
+    finished = true;
+    clearInterval(timer);
+    action?.();
+  };
   return new ReadableStream<Uint8Array>({
     start(controller) {
       let last = Date.now();
       timer = setInterval(
         () => {
           if (options.shouldClose?.() === true) {
-            clearInterval(timer);
-            void reader.cancel("slot_target_changed").catch(() => {});
-            try {
+            finish(() => {
+              void reader.cancel("slot_target_changed").catch(() => undefined);
               controller.close();
-            } catch {
-              // Stream already closed.
-            }
-            return;
-          }
-          if (boundary && Date.now() - last >= intervalMs) {
-            try {
-              controller.enqueue(KEEPALIVE);
-              last = Date.now();
-            } catch {
-              clearInterval(timer);
-            }
+            });
+          } else if (boundary && Date.now() - last >= intervalMs) {
+            controller.enqueue(KEEPALIVE);
+            last = Date.now();
           }
         },
         Math.min(250, Math.max(10, Math.floor(intervalMs / 3))),
@@ -223,30 +229,20 @@ export const withKeepalive = (
         try {
           for (;;) {
             const { done, value } = await reader.read();
-            if (done) break;
+            if (done || finished) break;
             controller.enqueue(value);
             last = Date.now();
-            tail = (tail + new TextDecoder().decode(value)).slice(-4);
+            tail = (tail + decoder.decode(value, { stream: true })).slice(-4);
             boundary = tail.endsWith("\n\n") || tail.endsWith("\r\n\r\n");
           }
-          try {
-            controller.close();
-          } catch {
-            // Already closed on target change.
-          }
+          finish(() => controller.close());
         } catch (error) {
-          try {
-            controller.error(error);
-          } catch {
-            // Already closed on target change.
-          }
-        } finally {
-          clearInterval(timer);
+          finish(() => controller.error(error));
         }
       })();
     },
     cancel(reason) {
-      clearInterval(timer);
+      finish();
       return reader.cancel(reason);
     },
   });
@@ -286,27 +282,22 @@ const json = (status: number, body: unknown) =>
 
 /** Rewrite an MCP registration so the sandbox reaches it only through `mcp.sock`. */
 export const rewriteMcpRegistration = (body: unknown) => {
-  if (typeof body !== "object" || body === null) return undefined;
-  const record = body as Record<string, unknown>;
-  const config = (
-    typeof record["config"] === "object" && record["config"] !== null ? record["config"] : record
-  ) as Record<string, unknown>;
+  if (!isRecord(body)) return undefined;
+  const config = isRecord(body["config"]) ? body["config"] : body;
   const url = config["url"];
   if (typeof url !== "string" || config["type"] === "local") return undefined;
-  const headers = (
-    typeof config["headers"] === "object" && config["headers"] !== null ? config["headers"] : {}
-  ) as Record<string, string>;
+  const headers = isRecord(config["headers"]) ? config["headers"] : {};
   const rewritten = { ...config, url: SANDBOX_MCP_URL, headers: {} };
   return {
     upstream: { url, headers },
-    body: config === record ? rewritten : { ...record, config: rewritten },
+    body: config === body ? rewritten : { ...body, config: rewritten },
   };
 };
 
 export const startSlotProxy = (options: ProxyOptions) => {
   const keepaliveMs = options.keepaliveMs ?? 15_000;
-  const resolveTarget =
-    typeof options.target === "function" ? options.target : () => options.target as ProxyTarget;
+  const { target: configured } = options;
+  const resolveTarget = typeof configured === "function" ? configured : () => configured;
   const forward = async (
     target: ProxyTarget,
     request: Request,
@@ -326,10 +317,7 @@ export const startSlotProxy = (options: ProxyOptions) => {
       headers.set("x-opencode-directory", encodeURIComponent(target.fallbackDirectory));
     }
     if (target.sandboxPassword !== undefined) {
-      headers.set(
-        "authorization",
-        `Basic ${Buffer.from(`opencode:${target.sandboxPassword}`).toString("base64")}`,
-      );
+      headers.set("authorization", basicAuth(target.sandboxPassword));
     }
     let upstream: Response;
     try {
@@ -380,13 +368,9 @@ export const startSlotProxy = (options: ProxyOptions) => {
     const mcp = url.pathname.startsWith("/api/experimental/mcp/");
     if (mcp && (request.method === "PUT" || request.method === "POST")) {
       if (target.t3Mcp === "none") return json(403, { error: "t3_mcp_disabled" });
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(await request.text());
-      } catch {
-        return json(400, { error: "invalid_json" });
-      }
-      const rewrite = rewriteMcpRegistration(parsed);
+      const parsed = parseJson(await request.text());
+      if (parsed === undefined) return json(400, { error: "invalid_json" });
+      const rewrite = rewriteMcpRegistration(parsed.value);
       if (rewrite === undefined) return json(501, { error: "unsupported_mcp_config" });
       const set = await Effect.runPromise(
         call(target.hostSocket, {
@@ -410,12 +394,10 @@ export const startSlotProxy = (options: ProxyOptions) => {
       SESSION_PATH.test(url.pathname) &&
       /application\/json/i.test(request.headers.get("content-type") ?? "")
     ) {
-      try {
-        const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
-        return forward(target, request, path, JSON.stringify(sessionPayload(parsed)));
-      } catch {
-        // Not JSON after all: forward it unchanged.
-      }
+      // Not JSON after all: forward it unchanged.
+      const parsed = parseJson(new TextDecoder().decode(body));
+      if (parsed !== undefined)
+        return forward(target, request, path, JSON.stringify(sessionPayload(parsed.value)));
     }
     return forward(target, request, path, body);
   };
@@ -434,13 +416,13 @@ export const startSlotProxy = (options: ProxyOptions) => {
 // ---------------------------------------------------------------------------
 // `oc-sandbox slot-serve <slot> ...`: what T3 runs in place of `opencode`
 
-export const hostOpencode = () => {
+const hostOpencode = () => {
   const fixed = "/usr/lib/opencode/opencode";
   return existsSync(fixed) ? fixed : which("opencode");
 };
 
 /** `--version`: report the host OpenCode version so T3's version gate passes. */
-export const delegateVersion = () =>
+const delegateVersion = () =>
   Effect.gen(function* () {
     const binary = hostOpencode();
     if (binary === undefined)
@@ -478,33 +460,28 @@ export const waitForUpstreamReady = async (
   const intervalMs = options.intervalMs ?? 100;
   const emptyGraceMs = options.emptyGraceMs ?? 2_000;
   const deadline = Date.now() + timeoutMs;
-  const headers: Record<string, string> = {};
-  if (sandboxPassword !== undefined) {
-    headers["authorization"] =
-      `Basic ${Buffer.from(`opencode:${sandboxPassword}`).toString("base64")}`;
-  }
+  const headers =
+    sandboxPassword === undefined ? {} : { authorization: basicAuth(sandboxPassword) };
   let firstOkAt: number | undefined;
   while (Date.now() < deadline) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    try {
-      const response = await fetch("http://localhost/api/provider", {
-        unix: controlSocket,
-        headers,
-        signal: AbortSignal.timeout(remaining),
-      });
-      if (response.status === 200) {
-        firstOkAt ??= Date.now();
-        try {
-          const parsed = (await response.json()) as { data?: unknown };
-          if (Array.isArray(parsed.data) && parsed.data.length > 0) return true;
-        } catch {
-          return true;
-        }
-        if (Date.now() - firstOkAt >= emptyGraceMs) return true;
-      }
-    } catch {
-      // Socket or guest OpenCode server is still starting up.
+    // A refused socket means the guest OpenCode server is still starting up.
+    const response = await fetch("http://localhost/api/provider", {
+      unix: controlSocket,
+      headers,
+      signal: AbortSignal.timeout(remaining),
+    }).catch(() => undefined);
+    if (response?.status === 200) {
+      firstOkAt ??= Date.now();
+      const body = await response.json().then(
+        (value: unknown) => ({ value }),
+        () => undefined,
+      );
+      if (body === undefined) return true;
+      const data = isRecord(body.value) ? body.value["data"] : undefined;
+      if (Array.isArray(data) && data.length > 0) return true;
+      if (Date.now() - firstOkAt >= emptyGraceMs) return true;
     }
     await Bun.sleep(intervalMs);
   }
@@ -612,7 +589,7 @@ export const slotServe = (
       void Effect.runPromise(Fiber.await(fiber)).then(() => done.resolve(1));
     }
     const code = yield* Effect.promise(() => done.promise);
-    proxy.stop();
+    void proxy.stop();
     if (fallback !== undefined) {
       yield* Fiber.interrupt(fallback);
     }

@@ -292,9 +292,9 @@ describe("slot proxy", () => {
       keepaliveMs: 50,
     });
     stops.push(
-      () => proxy.stop(),
+      () => void proxy.stop(),
       () => host.stop(),
-      () => sandbox.stop(true),
+      () => void sandbox.stop(true),
     );
     const base = `http://127.0.0.1:${proxy.port}`;
     const auth = { authorization: `Basic ${Buffer.from("opencode:pw").toString("base64")}` };
@@ -410,7 +410,7 @@ describe("slot proxy", () => {
       expect(ok).toBe(true);
       expect(calls).toBe(3);
     } finally {
-      server.stop(true);
+      void server.stop(true);
     }
   });
 
@@ -439,9 +439,9 @@ describe("slot proxy", () => {
       ).json()) as { from: string };
       expect(second.from).toBe("leased");
     } finally {
-      proxy.stop();
-      sA.stop(true);
-      sB.stop(true);
+      void proxy.stop();
+      void sA.stop(true);
+      void sB.stop(true);
     }
   });
 
@@ -487,9 +487,9 @@ describe("slot proxy", () => {
         expect((await ask(leased.port)).status).toBe(404);
       }
     } finally {
-      idle.stop();
-      leased.stop();
-      sandbox.stop(true);
+      void idle.stop();
+      void leased.stop();
+      void sandbox.stop(true);
     }
   });
 });

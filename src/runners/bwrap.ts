@@ -12,7 +12,7 @@ import { GUEST, guestPrefix, type RunnerInput, sandboxEnv } from "./common";
 const ROOT_LINKS = ["/bin", "/sbin", "/lib", "/lib64", "/lib32"];
 
 /** Recreate the host's /bin, /lib, /lib64 symlinks (or bind them read-only if they are real dirs). */
-export const rootLinkArgs = (): ReadonlyArray<string> =>
+const rootLinkArgs = (): ReadonlyArray<string> =>
   ROOT_LINKS.flatMap((path) => {
     try {
       const stat = lstatSync(path);
@@ -35,7 +35,7 @@ const ETC_RO = [
 ];
 
 /** Build the full bwrap argv for a sandbox. Pure, so tests can check it. */
-export const bwrapArgs = (input: RunnerInput): ReadonlyArray<string> => {
+const bwrapArgs = (input: RunnerInput): ReadonlyArray<string> => {
   const { paths } = input;
   const args: Array<string> = [
     "bwrap",

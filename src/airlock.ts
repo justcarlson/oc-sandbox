@@ -1,19 +1,19 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, normalize, posix } from "node:path";
+import { join, posix } from "node:path";
 
 import { Effect, Schema } from "effect";
 
 import { GUEST } from "./runners/common";
 import { CommandFailed, execOk } from "./util";
 
-export class AirlockError extends Schema.TaggedError<AirlockError>()("AirlockError", {
+class AirlockError extends Schema.TaggedError<AirlockError>()("AirlockError", {
   reason: Schema.Literals(["not_a_repo", "copy_failed", "init_failed", "fetch_failed", "tripwire"]),
   detail: Schema.String,
 }) {}
 
 /** Git with hooks, fsmonitor and other repo-controlled helpers turned off. */
-export const SAFE_GIT: ReadonlyArray<string> = [
+const SAFE_GIT: ReadonlyArray<string> = [
   "git",
   "-c",
   "core.hooksPath=/dev/null",
@@ -192,7 +192,7 @@ export const scanTripwires = (entries: ReadonlyArray<TreeEntry>): ReadonlyArray<
   });
 
 /** Changed entries between `base` and `ref` in `repo`, with modes and symlink targets. */
-export const changedEntries = (repo: string, base: string, ref: string) =>
+const changedEntries = (repo: string, base: string, ref: string) =>
   Effect.gen(function* () {
     const raw = yield* git(
       ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, ref, "--"],
@@ -219,6 +219,8 @@ export const changedEntries = (repo: string, base: string, ref: string) =>
     return entries;
   });
 
+const isTreeType = (value: string): value is TreeNode["type"] =>
+  value === "tree" || value === "blob" || value === "link" || value === "commit";
 type TreeNode = { readonly type: "tree" | "blob" | "link" | "commit"; readonly target?: string };
 
 const MAX_LINK_HOPS = 40;
@@ -272,7 +274,7 @@ const escapingLinks = (repo: string, ref: string) =>
       const [mode = "", type = "", object = ""] = line.slice(0, tab).split(" ");
       const path = line.slice(tab + 1);
       if (mode === "120000") links.push({ path, object });
-      else tree.set(path, { type: type as TreeNode["type"] });
+      else tree.set(path, { type: isTreeType(type) ? type : "blob" });
     }
     for (const link of links) {
       const target = yield* git(["cat-file", "blob", link.object], repo);
@@ -285,7 +287,7 @@ const escapingLinks = (repo: string, ref: string) =>
     );
   });
 
-export type LandResult = {
+type LandResult = {
   readonly refs: ReadonlyArray<string>;
   readonly changed: number;
   readonly tripwires: ReadonlyArray<Tripwire>;
@@ -423,5 +425,3 @@ const hostObjectsOf = (hostRepo: string) =>
       () => new AirlockError({ reason: "not_a_repo", detail: "no_objects_dir" }),
     ),
   );
-
-export const normalizeHostPath = (path: string) => normalize(path);

@@ -101,7 +101,7 @@ export const RO_SCRIPT =
 const RW_SCRIPT = 'set -e; mount -n --bind "$1" "$2"';
 
 /** Remove an empty mount point; never throws, so cleanup cannot turn an error into a defect. */
-export const removeMountPoint = (path: string, isDir: boolean) => {
+const removeMountPoint = (path: string, isDir: boolean) => {
   try {
     if (isDir) rmdirSync(path);
     else rmSync(path, { force: true });

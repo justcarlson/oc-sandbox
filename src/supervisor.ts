@@ -39,16 +39,29 @@ import {
 } from "./runners/kvm";
 import { ensureImage, podmanArgs } from "./runners/podman";
 import { isBlockedMcpTool, isSensitivePath, isSensitivePort } from "./security";
-import { type Plane, PolicyStore, startPlane } from "./socket-plane";
+import { type Plane, type PlaneError, PolicyStore, startPlane } from "./socket-plane";
 import {
   type CapabilityPolicy,
   type GrantKind,
+  GrantKind as GrantKindSchema,
   type GrantRecord,
   type SandboxSpec,
   runnerFor,
 } from "./spec";
-import { hash64, withWideEvent } from "./telemetry";
-import { nowIso, parseTtl, runId, sandboxPaths, sha256, stateHome, which } from "./util";
+import { claimOutcome, hash64, withWideEvent } from "./telemetry";
+import {
+  errorTag,
+  isRecord,
+  nowIso,
+  parseJsonRecord,
+  parseTtl,
+  runId,
+  sandboxPaths,
+  sha256,
+  stateHome,
+  stringRecord,
+  which,
+} from "./util";
 
 export class SupervisorError extends Schema.TaggedError<SupervisorError>()("SupervisorError", {
   reason: Schema.Literals(["denied", "spawn_failed", "boot_timeout", "bad_request", "unsupported"]),
@@ -60,7 +73,7 @@ export class SandboxExit extends Schema.TaggedError<SandboxExit>()("SandboxExit"
   code: Schema.Number,
 }) {}
 
-export class SandboxTimeout extends Schema.TaggedError<SandboxTimeout>()("SandboxTimeout", {
+class SandboxTimeout extends Schema.TaggedError<SandboxTimeout>()("SandboxTimeout", {
   after_ms: Schema.Number,
 }) {}
 
@@ -75,7 +88,7 @@ export const findGuestBinary = (): string | undefined => {
   return candidates.find((path): path is string => path !== undefined && existsSync(path));
 };
 
-export const policyFromSpec = (spec: SandboxSpec): CapabilityPolicy => ({
+const policyFromSpec = (spec: SandboxSpec): CapabilityPolicy => ({
   models: [...(spec.llm?.models ?? [])],
   llm_paths: [...(spec.llm?.paths ?? [])],
   egress_domains: [...spec.egress.domains],
@@ -111,57 +124,65 @@ type ActiveGrant = {
   expiry?: Fiber.Fiber<unknown, unknown>;
 };
 
+/** The telemetry `mode` of a grant: the mount mode for mounts, else fixed by kind. */
+const FIXED_GRANT_MODE: Record<
+  Exclude<GrantKind, "mount">,
+  "ro" | "in" | "out" | "allowlist" | "other"
+> = {
+  tool_bin: "ro",
+  port_in: "in",
+  port_out: "out",
+  egress: "allowlist",
+  model: "allowlist",
+  tool_mcp: "allowlist",
+  env: "other",
+};
 const grantMode = (kind: GrantKind, mode: string | undefined) => {
-  switch (kind) {
-    case "mount":
-      return mode === "rw" ? "rw" : "ro";
-    case "tool_bin":
-      return "ro";
-    case "port_in":
-      return "in";
-    case "port_out":
-      return "out";
-    case "egress":
-    case "model":
-    case "tool_mcp":
-      return "allowlist";
-    default:
-      return "other";
-  }
+  if (kind !== "mount") return FIXED_GRANT_MODE[kind];
+  return mode === "rw" ? "rw" : "ro";
 };
 
-const GRANT_KINDS: ReadonlyArray<GrantKind> = [
+/** Kinds that need a live mount or port tunnel, which a KVM guest lacks (see `runners/kvm.ts`). */
+const LIVE_ONLY_KINDS: ReadonlySet<GrantKind> = new Set([
   "mount",
+  "tool_bin",
   "port_in",
   "port_out",
-  "tool_bin",
-  "tool_mcp",
-  "egress",
-  "model",
-  "env",
-];
+]);
+
+/** The `CapabilityPolicy` list each policy-only grant kind edits. */
+const POLICY_LIST = {
+  port_in: "ports_in",
+  port_out: "ports_out",
+  egress: "egress_domains",
+  model: "models",
+  tool_mcp: "mcp_tools",
+} as const;
+type PolicyKey = (typeof POLICY_LIST)[keyof typeof POLICY_LIST];
+
+const isGrantKind = Schema.is(GrantKindSchema);
+const DOMAIN = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
 
 const asString = (value: unknown) => (typeof value === "string" ? value : undefined);
 
-const readPeakRss = (cgroupPath: string | undefined) => {
-  if (cgroupPath === undefined) return undefined;
+const safeRead = (path: string) => {
   try {
-    return Number(readFileSync(join("/sys/fs/cgroup", cgroupPath, "memory.peak"), "utf8").trim());
+    return readFileSync(path, "utf8");
   } catch {
-    return undefined;
+    return "";
   }
 };
 
-const cgroupOf = (pid: number) => {
-  try {
-    const line = readFileSync(`/proc/${pid}/cgroup`, "utf8")
-      .split("\n")
-      .find((l) => l.startsWith("0::"));
-    return line?.slice(3);
-  } catch {
-    return undefined;
-  }
-};
+const readPeakRss = (cgroupPath: string | undefined) =>
+  cgroupPath === undefined
+    ? 0
+    : Number(safeRead(join("/sys/fs/cgroup", cgroupPath, "memory.peak")).trim());
+
+const cgroupOf = (pid: number) =>
+  safeRead(`/proc/${pid}/cgroup`)
+    .split("\n")
+    .find((line) => line.startsWith("0::"))
+    ?.slice(3);
 
 /**
  * Start a sandbox and supervise it until its command exits. Emits one `sandbox.run` event at the
@@ -320,11 +341,7 @@ export const up = (options: UpOptions) => {
           ),
         );
         const ns: MountNamespace =
-          tier === "bwrap"
-            ? { kind: "bwrap", holderPid: child.pid }
-            : tier === "kvm"
-              ? { kind: "kvm" }
-              : { kind: "podman" };
+          tier === "bwrap" ? { kind: "bwrap", holderPid: child.pid } : { kind: tier };
         // Resolved once the holder is in its scope (systemd-run moves the PID after spawn).
         let cgroupPath: string | undefined;
         const resolveCgroup = () => {
@@ -335,7 +352,7 @@ export const up = (options: UpOptions) => {
         let peakRss = 0;
         const sampler = setInterval(() => {
           resolveCgroup();
-          peakRss = Math.max(peakRss, readPeakRss(cgroupPath) ?? 0);
+          peakRss = Math.max(peakRss, readPeakRss(cgroupPath));
         }, 1000);
 
         const grants = new Map<string, ActiveGrant>();
@@ -344,15 +361,11 @@ export const up = (options: UpOptions) => {
         let deniedGrants = 0;
 
         // Wait for the holder namespace to make `live` a shared mount before any live mount.
+        const holderReady = () =>
+          tier !== "bwrap" || safeRead(`/proc/${child.pid}/mountinfo`).includes(` ${paths.live} `);
         yield* Effect.promise(async () => {
-          for (let i = 0; i < 100; i++) {
-            if (tier !== "bwrap" || existsSync(`/proc/${child.pid}/ns/mnt`)) {
-              const mountinfo = tier === "bwrap" ? safeRead(`/proc/${child.pid}/mountinfo`) : "x";
-              if (tier !== "bwrap" || mountinfo.includes(` ${paths.live} `)) return;
-            }
-            if (child.exitCode !== null) return;
+          for (let i = 0; i < 100 && !holderReady() && child.exitCode === null; i++)
             await Bun.sleep(20);
-          }
         });
         resolveCgroup();
 
@@ -378,16 +391,17 @@ export const up = (options: UpOptions) => {
           status: "starting",
         };
 
-        const emitGrant = (
-          grant: {
-            id: string;
-            kind: GrantKind;
-            value: string;
-            mode?: string | undefined;
-            ttlMs?: number | undefined;
-          },
+        type GrantInfo = {
+          id: string;
+          kind: GrantKind;
+          value: string;
+          mode?: string | undefined;
+          ttlMs?: number | undefined;
+        };
+        const grantEvent = <A, E>(
+          grant: GrantInfo,
           action: "allow" | "revoke" | "deny" | "expire",
-          body: Effect.Effect<unknown, unknown>,
+          body: (fields: object) => Effect.Effect<A, E>,
         ) =>
           withWideEvent(
             "sandbox.grant",
@@ -401,14 +415,14 @@ export const up = (options: UpOptions) => {
               sensitive_override: 0,
               ttl_seconds: Math.round((grant.ttlMs ?? 0) / 1000),
             },
-            (f) =>
-              action === "deny"
-                ? Effect.sync(() => {
-                    (f as Record<string, unknown>)["outcome"] = "denied";
-                  })
-                : body,
+            body,
             options.eventsPath === undefined ? {} : { path: options.eventsPath },
           );
+        const emitGrant = <A, E>(
+          grant: GrantInfo,
+          action: "allow" | "revoke" | "expire",
+          body: Effect.Effect<A, E>,
+        ) => grantEvent(grant, action, () => body);
 
         const revoke = (grantId: string, action: "revoke" | "expire") =>
           Effect.gen(function* () {
@@ -435,20 +449,22 @@ export const up = (options: UpOptions) => {
           Effect.gen(function* () {
             deniedGrants += 1;
             fields.grants_denied_count = deniedGrants;
-            yield* emitGrant({ id: `g${runId().slice(0, 12)}`, kind, value }, "deny", Effect.void);
+            yield* grantEvent({ id: `g${runId().slice(0, 12)}`, kind, value }, "deny", (event) =>
+              Effect.sync(() => claimOutcome(event, "denied")),
+            );
             return yield* new SupervisorError({ reason: "denied", detail });
           });
 
+        const addPolicy = <K extends PolicyKey>(key: K, item: CapabilityPolicy[K][number]) =>
+          policy.update((p) => ({ ...p, [key]: [...new Set([...p[key], item])] }));
+        const removePolicy = <K extends PolicyKey>(key: K, item: CapabilityPolicy[K][number]) =>
+          policy.update((p) => ({ ...p, [key]: p[key].filter((x) => x !== item) }));
+
         const allow = (params: Record<string, unknown>) =>
           Effect.gen(function* () {
-            const kind = asString(params["kind"]) as GrantKind | undefined;
+            const kind = asString(params["kind"]);
             const value = asString(params["value"]);
-            if (
-              kind === undefined ||
-              !GRANT_KINDS.includes(kind) ||
-              value === undefined ||
-              value === ""
-            ) {
+            if (!isGrantKind(kind) || value === undefined || value === "") {
               return yield* new SupervisorError({
                 reason: "bad_request",
                 detail: "kind_and_value_required",
@@ -459,18 +475,14 @@ export const up = (options: UpOptions) => {
             if (ttlText !== undefined && ttlMs === undefined) {
               return yield* new SupervisorError({ reason: "bad_request", detail: "bad_ttl" });
             }
-            const mode = asString(params["mode"]) === "rw" ? "rw" : "ro";
+            const mode = kind === "mount" && asString(params["mode"]) === "rw" ? "rw" : "ro";
             const grantId = `g${runId().slice(0, 12)}`;
             let undo: Effect.Effect<void> = Effect.void;
             let as: string | undefined;
             let extra: Record<string, unknown> = {};
-            const port = Number(value);
 
             // A KVM guest has no live mounts or live port tunnels; see `runners/kvm.ts`.
-            if (
-              tier === "kvm" &&
-              (kind === "mount" || kind === "tool_bin" || kind === "port_in" || kind === "port_out")
-            ) {
+            if (tier === "kvm" && LIVE_ONLY_KINDS.has(kind)) {
               return yield* deny(kind, value, "unsupported_on_kvm");
             }
 
@@ -489,26 +501,20 @@ export const up = (options: UpOptions) => {
                     detail: "tool_bin_not_a_file",
                   });
                 }
-                as = asString(params["as"]) ?? basename(host);
-                const name = as;
+                const name = asString(params["as"]) ?? basename(host);
+                as = name;
                 // Tool binaries go under live/bin, which is on the guest PATH.
                 const liveDir = kind === "tool_bin" ? join(paths.live, "bin") : paths.live;
                 const key = kind === "tool_bin" ? `bin/${name}` : name;
                 const mounted = yield* emitGrant(
-                  {
-                    id: grantId,
-                    kind,
-                    value: host,
-                    mode: kind === "tool_bin" ? "ro" : mode,
-                    ttlMs,
-                  },
+                  { id: grantId, kind, value: host, mode, ttlMs },
                   "allow",
-                  mount(ns, liveDir, host, name, kind === "tool_bin" ? "ro" : mode, {
+                  mount(ns, liveDir, host, name, mode, {
                     home,
                     stageDir: join(dirname(paths.live), ".stage"),
                   }),
                 );
-                mounts.set(key, mounted as LiveMount);
+                mounts.set(key, mounted);
                 undo = umount(ns, liveDir, name).pipe(
                   Effect.tap(() => Effect.sync(() => mounts.delete(key))),
                   Effect.ignore,
@@ -518,27 +524,22 @@ export const up = (options: UpOptions) => {
               }
               case "port_in":
               case "port_out": {
+                const port = Number(value);
                 if (!Number.isInteger(port) || port < 1 || port > 65535) {
                   return yield* new SupervisorError({ reason: "bad_request", detail: "bad_port" });
                 }
                 if (kind === "port_out" && isSensitivePort(port))
                   return yield* deny(kind, value, "sensitive_port");
-                const key = kind === "port_in" ? "ports_in" : "ports_out";
-                policy.update((p) => ({ ...p, [key]: [...new Set([...p[key], port])] }));
-                const opened = yield* emitGrant(
+                const key = POLICY_LIST[kind];
+                addPolicy(key, port);
+                const opened = yield* emitGrant<number | string, PlaneError>(
                   { id: grantId, kind, value, ttlMs },
                   "allow",
                   kind === "port_in" ? plane.openPortIn(port) : plane.openPortOut(port),
-                ).pipe(
-                  Effect.tapError(() =>
-                    Effect.sync(() =>
-                      policy.update((p) => ({ ...p, [key]: p[key].filter((x) => x !== port) })),
-                    ),
-                  ),
+                ).pipe(Effect.tapError(() => Effect.sync(() => removePolicy(key, port))));
+                undo = Effect.sync(() => removePolicy(key, port)).pipe(
+                  Effect.andThen(plane.closePort(kind === "port_in" ? "in" : "out", port)),
                 );
-                undo = Effect.sync(() =>
-                  policy.update((p) => ({ ...p, [key]: p[key].filter((x) => x !== port) })),
-                ).pipe(Effect.andThen(plane.closePort(kind === "port_in" ? "in" : "out", port)));
                 extra = kind === "port_in" ? { host_port: opened } : { guest_port: port };
                 break;
               }
@@ -547,26 +548,15 @@ export const up = (options: UpOptions) => {
               case "tool_mcp": {
                 if (kind === "tool_mcp" && isBlockedMcpTool(value))
                   return yield* deny(kind, value, "blocked_tool");
-                if (
-                  kind === "egress" &&
-                  !/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i.test(
-                    value,
-                  )
-                ) {
+                if (kind === "egress" && !DOMAIN.test(value))
                   return yield* deny(kind, value, "bad_domain");
-                }
-                const key =
-                  kind === "egress" ? "egress_domains" : kind === "model" ? "models" : "mcp_tools";
+                const key = POLICY_LIST[kind];
                 yield* emitGrant(
                   { id: grantId, kind, value, ttlMs },
                   "allow",
-                  Effect.sync(() =>
-                    policy.update((p) => ({ ...p, [key]: [...new Set([...p[key], value])] })),
-                  ),
+                  Effect.sync(() => addPolicy(key, value)),
                 );
-                undo = Effect.sync(() => {
-                  policy.update((p) => ({ ...p, [key]: p[key].filter((x) => x !== value) }));
-                });
+                undo = Effect.sync(() => removePolicy(key, value));
                 break;
               }
               case "env":
@@ -581,9 +571,7 @@ export const up = (options: UpOptions) => {
               value,
               granted_at: nowIso(),
               ...(as === undefined ? {} : { as }),
-              ...(kind === "mount" || kind === "tool_bin"
-                ? { mode: kind === "tool_bin" ? ("ro" as const) : mode }
-                : {}),
+              ...(kind === "mount" || kind === "tool_bin" ? { mode } : {}),
               ...(ttlMs === undefined
                 ? {}
                 : { expires_at: new Date(Date.now() + ttlMs).toISOString() }),
@@ -614,15 +602,14 @@ export const up = (options: UpOptions) => {
           egress_denied_count: plane.deniedCount(),
         });
 
-        let stopRequested = false;
-        const exitCode = () =>
-          child.exitCode === null
-            ? typeof child.signalCode === "string"
-              ? 128 + (osConstants.signals[child.signalCode] ?? 0)
-              : -1
-            : tier === "kvm"
-              ? kvmExitCode(child.exitCode)
-              : child.exitCode;
+        const lifecycle = { stopRequested: false };
+        const exitCode = () => {
+          if (child.exitCode !== null)
+            return tier === "kvm" ? kvmExitCode(child.exitCode) : child.exitCode;
+          return typeof child.signalCode === "string"
+            ? 128 + osConstants.signals[child.signalCode]
+            : -1;
+        };
         const stop = () => {
           if (child.exitCode !== null) return;
           child.kill("SIGTERM");
@@ -631,13 +618,8 @@ export const up = (options: UpOptions) => {
           }, 5000).unref();
         };
 
-        const handle = (request: {
-          method?: unknown;
-          params?: unknown;
-        }): Effect.Effect<unknown, unknown> => {
-          const params = (
-            typeof request.params === "object" && request.params !== null ? request.params : {}
-          ) as Record<string, unknown>;
+        const handle = (request: ControlRequest): Effect.Effect<unknown, unknown> => {
+          const params = isRecord(request.params) ? request.params : {};
           switch (request.method) {
             case "status":
               return Effect.sync(status);
@@ -669,7 +651,7 @@ export const up = (options: UpOptions) => {
                 );
               }
               const url = asString(params["url"]);
-              const headers = (params["headers"] ?? {}) as Record<string, string>;
+              const headers = stringRecord(params["headers"]);
               return Effect.sync(() => {
                 plane.setMcpUpstream(url === undefined ? undefined : { url, headers });
                 return { mcp_url: `http://127.0.0.1:18773/mcp` };
@@ -677,7 +659,7 @@ export const up = (options: UpOptions) => {
             }
             case "down":
               return Effect.sync(() => {
-                stopRequested = true;
+                lifecycle.stopRequested = true;
                 stop();
                 return { stopping: true };
               });
@@ -692,14 +674,19 @@ export const up = (options: UpOptions) => {
         yield* Effect.sync(() => writeRecord(record));
 
         // Apply the spec's mounts as live grants so they can be revoked like any other.
-        for (const entry of spec.mount) {
-          yield* allow({ kind: "mount", value: entry.host, as: entry.as, mode: entry.mode }).pipe(
+        const grantFromSpec = (label: string, params: Record<string, unknown>) =>
+          allow(params).pipe(
             Effect.catch((error) =>
-              Effect.sync(() =>
-                console.error(`oc-sandbox: mount ${entry.as} failed: ${String(error)}`),
-              ),
+              Effect.sync(() => console.error(`oc-sandbox: ${label} failed: ${String(error)}`)),
             ),
           );
+        for (const entry of spec.mount) {
+          yield* grantFromSpec(`mount ${entry.as}`, {
+            kind: "mount",
+            value: entry.host,
+            as: entry.as,
+            mode: entry.mode,
+          });
         }
 
         // Boot: wait for the guest relay to dial shim.sock (only when a guest binary is mounted, or
@@ -717,13 +704,7 @@ export const up = (options: UpOptions) => {
             ...spec.ports.outbound.map((port) => ({ kind: "port_out", port })),
           ];
           for (const { kind, port } of specPorts) {
-            yield* allow({ kind, value: String(port) }).pipe(
-              Effect.catch((error) =>
-                Effect.sync(() =>
-                  console.error(`oc-sandbox: ${kind} ${port} failed: ${String(error)}`),
-                ),
-              ),
-            );
+            yield* grantFromSpec(`${kind} ${port}`, { kind, value: String(port) });
           }
           if (!(yield* plane.release()))
             yield* Effect.sync(() => console.error("oc-sandbox: guest did not confirm start"));
@@ -756,14 +737,13 @@ export const up = (options: UpOptions) => {
           Effect.ensuring(
             Effect.gen(function* () {
               clearInterval(sampler);
-              for (const grantId of Array.from(grants.keys())) {
-                const active = grants.get(grantId);
-                if (active?.expiry !== undefined) yield* Fiber.interrupt(active.expiry);
+              for (const active of grants.values()) {
+                if (active.expiry !== undefined) yield* Fiber.interrupt(active.expiry);
               }
               grants.clear();
               control.stop();
               plane.stop();
-              peakRss = Math.max(peakRss, readPeakRss(cgroupPath) ?? 0);
+              peakRss = Math.max(peakRss, readPeakRss(cgroupPath));
               fields.peak_rss_bytes = peakRss;
               fields.metrics = {
                 exit_code: exitCode(),
@@ -781,8 +761,8 @@ export const up = (options: UpOptions) => {
           ),
         );
         const code = tier === "kvm" ? kvmExitCode(rawCode) : rawCode;
-        if (stopRequested) {
-          (fields as Record<string, unknown>)["outcome"] = "killed";
+        if (lifecycle.stopRequested) {
+          claimOutcome(fields, "killed");
           return { id, run_id: run, code: exitCode() };
         }
         if (code !== 0) return yield* new SandboxExit({ code });
@@ -792,28 +772,21 @@ export const up = (options: UpOptions) => {
   );
 };
 
-const safeRead = (path: string) => {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return "";
-  }
-};
+type ControlRequest = { readonly method?: unknown; readonly params?: unknown };
 
-/** Serve newline-delimited JSON requests on a 0600 Unix socket in a 0700 directory. */
 const errorReply = (error: unknown): Record<string, unknown> => ({
   ok: false,
-  error:
-    typeof error === "object" && error !== null && "_tag" in error ? String(error._tag) : "error",
+  error: errorTag(error) ?? "error",
   detail:
-    typeof error === "object" && error !== null && "reason" in error
-      ? `${String(error.reason)}${"detail" in error ? `:${String(error.detail)}` : ""}`
+    isRecord(error) && "reason" in error
+      ? `${String(error["reason"])}${"detail" in error ? `:${String(error["detail"])}` : ""}`
       : String(error),
 });
 
+/** Serve newline-delimited JSON requests on a 0600 Unix socket in a 0700 directory. */
 export const serveControl = (
   path: string,
-  handle: (request: { method?: unknown; params?: unknown }) => Effect.Effect<unknown, unknown>,
+  handle: (request: ControlRequest) => Effect.Effect<unknown, unknown>,
 ) => {
   rmSync(path, { force: true });
   type Data = { buffer: string };
@@ -832,10 +805,8 @@ export const serveControl = (
         ) {
           const line = socket.data.buffer.slice(0, nl);
           socket.data.buffer = socket.data.buffer.slice(nl + 1);
-          let request: { method?: unknown; params?: unknown };
-          try {
-            request = JSON.parse(line) as typeof request;
-          } catch {
+          const request = parseJsonRecord(line);
+          if (request === undefined) {
             socket.write(`${JSON.stringify({ ok: false, error: "bad_json" })}\n`);
             continue;
           }
@@ -847,13 +818,9 @@ export const serveControl = (
             ),
           )
             .catch((error: unknown) => errorReply(error))
-            .then((reply) => {
-              try {
-                socket.write(`${JSON.stringify(reply)}\n`);
-              } catch {
-                // The client went away.
-              }
-            });
+            // A write to a client that went away may throw; nothing is left to tell it.
+            .then((reply) => socket.write(`${JSON.stringify(reply)}\n`))
+            .catch(() => undefined);
         }
       },
     },

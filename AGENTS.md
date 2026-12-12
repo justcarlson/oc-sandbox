@@ -35,9 +35,11 @@ generic paths such as `/home/user` and `example.com`.
 
 ## Checks
 
-Run `bun run ci` before you push. It runs format, `oxlint --deny-warnings`,
-`tsgo --noEmit`, vitest under Bun, a `bun build --compile` smoke and
-gitleaks. Integration tests in `tests/integration.test.ts` need bwrap and
+Run `bun run ci` before you push. It runs format, type-aware
+`oxlint --deny-warnings` (no unsafe casts, floating promises, nested ternaries
+or empty catches), `tsgo --noEmit`, `knip` (unused exports and files), vitest
+under Bun, a `bun build --compile` smoke and gitleaks. Parse untrusted input
+once at the boundary; do not cast it. Integration tests in `tests/integration.test.ts` need bwrap and
 unprivileged user namespaces; they skip as a suite when those are missing.
 
 ## Rules

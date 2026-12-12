@@ -95,7 +95,7 @@ export const llmDecision = (
   return { ok: true };
 };
 
-export const llmHandler =
+const llmHandler =
   (options: Pick<PlaneOptions, "policy" | "llm" | "fetch">) =>
   async (request: Request): Promise<Response> => {
     const llm = options.llm;
@@ -271,7 +271,7 @@ const filterSse = (body: ReadableStream<Uint8Array>, allowlist: () => ReadonlyAr
   );
 };
 
-export const mcpHandler =
+const mcpHandler =
   (options: Pick<PlaneOptions, "policy" | "fetch">, upstream: () => McpUpstream | undefined) =>
   async (request: Request): Promise<Response> => {
     const target = upstream();
