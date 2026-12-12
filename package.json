@@ -22,7 +22,7 @@
     "build:guest": "bun build --compile --target=bun-linux-x64 src/guest-shim.ts --outfile dist/oc-sandbox-guest",
     "build:smoke": "bun run build && ./dist/oc-sandbox --version && ./dist/oc-sandbox-guest --version",
     "secrets": "gitleaks dir . --no-banner --redact --config .gitleaks.toml",
-    "knip": "knip"
+    "knip": "knip-bun"
   },
   "dependencies": {
     "@effect/platform-bun": "4.1.7",
