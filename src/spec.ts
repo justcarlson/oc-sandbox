@@ -1,7 +1,7 @@
 import { Effect, Schema } from "effect";
 
 /** Errors raised while loading or validating a sandbox spec. */
-export class SpecError extends Schema.TaggedError<SpecError>()("SpecError", {
+class SpecError extends Schema.TaggedError<SpecError>()("SpecError", {
   reason: Schema.Literals(["read_failed", "toml_invalid", "schema_invalid"]),
   detail: Schema.String,
 }) {}
@@ -15,12 +15,12 @@ const PortNumber = Schema.Number.pipe(
 );
 const Mode = Schema.Literals(["ro", "rw"]);
 
-export const MountSpec = Schema.Struct({
+const MountSpec = Schema.Struct({
   host: Schema.String,
   as: MountName,
   mode: Mode.pipe(Schema.withDecodingDefaultKey(Effect.succeed("ro" as const))),
 });
-export type MountSpec = typeof MountSpec.Type;
+type MountSpec = typeof MountSpec.Type;
 
 export const ImageSpec = Schema.Struct({
   base: Schema.String.pipe(
@@ -31,7 +31,7 @@ export const ImageSpec = Schema.Struct({
 });
 export type ImageSpec = typeof ImageSpec.Type;
 
-export const LimitsSpec = Schema.Struct({
+const LimitsSpec = Schema.Struct({
   memory: Schema.optionalKey(Schema.String.pipe(Schema.check(Schema.isPattern(/^\d+[KMGT]?$/)))),
   cpu_percent: Schema.optionalKey(
     Schema.Number.pipe(
@@ -84,7 +84,7 @@ export const LlmSpec = Schema.Struct({
 });
 export type LlmSpec = typeof LlmSpec.Type;
 
-export const McpSpec = Schema.Struct({
+const McpSpec = Schema.Struct({
   upstream: Schema.optionalKey(Schema.String),
   tools: Schema.Array(Schema.String).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
 });
@@ -195,8 +195,8 @@ const StartedAt = Schema.String.pipe(
 );
 const HostSlug = Schema.String.pipe(Schema.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]{0,62}$/)));
 const Outcome = Schema.Literals(["success", "error", "timeout", "killed"]);
-export const LandResultValue = Schema.Literals(["none", "clean", "tripwire", "fsck_fail"]);
-export type LandResultValue = typeof LandResultValue.Type;
+const LandResultValue = Schema.Literals(["none", "clean", "tripwire", "fsck_fail"]);
+type LandResultValue = typeof LandResultValue.Type;
 const MetricKey = Schema.String.pipe(Schema.check(Schema.isPattern(/^[a-z][a-z0-9_.]{0,63}$/)));
 const Finite = Schema.Number.pipe(Schema.check(Schema.isFinite()));
 
@@ -204,7 +204,7 @@ const Finite = Schema.Number.pipe(Schema.check(Schema.isFinite()));
  * Wide events. Key sets match `agent.sandbox_runs` / `agent.sandbox_grants`
  * (the downstream telemetry schema) plus the section 2 envelope.
  */
-export const SandboxRunEvent = Schema.Struct({
+const SandboxRunEvent = Schema.Struct({
   event: Schema.Literal("sandbox.run"),
   event_version: Schema.Literal(1),
   run_id: RunIdField,
@@ -227,7 +227,7 @@ export const SandboxRunEvent = Schema.Struct({
   tripwire_count: Count,
   metrics: Schema.Record(MetricKey, Finite),
 });
-export const SandboxGrantEvent = Schema.Struct({
+const SandboxGrantEvent = Schema.Struct({
   event: Schema.Literal("sandbox.grant"),
   event_version: Schema.Literal(1),
   grant_id: Token,
@@ -245,7 +245,7 @@ export const SandboxGrantEvent = Schema.Struct({
   error_type: Token,
   release: Token,
 });
-export const SandboxLandEvent = Schema.Struct({
+const SandboxLandEvent = Schema.Struct({
   event: Schema.Literal("sandbox.land"),
   event_version: Schema.Literal(1),
   run_id: RunIdField,
@@ -258,7 +258,7 @@ export const SandboxLandEvent = Schema.Struct({
   tripwire_count: Count,
   release: Token,
 });
-export const SandboxGcEvent = Schema.Struct({
+const SandboxGcEvent = Schema.Struct({
   event: Schema.Literal("sandbox.gc"),
   event_version: Schema.Literal(1),
   run_id: RunIdField,

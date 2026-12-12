@@ -10,37 +10,39 @@ import { join } from "node:path";
 
 import { Effect, Schema } from "effect";
 
-import { isPidAlive, stateHome } from "./util";
+import { isPidAlive, parseJsonRecord, stateHome } from "./util";
 
 /** The record a running supervisor keeps on disk for the CLI, `land` and `gc`. */
-export type SandboxRecord = {
-  readonly id: string;
-  readonly run_id: string;
-  readonly supervisor_pid: number;
-  readonly runner: "bwrap" | "podman" | "kvm";
-  readonly holder_pid?: number;
-  readonly slot?: string;
-  readonly t3_mcp: "none" | "allowlist";
-  readonly host_socket: string;
-  readonly control_socket: string;
-  readonly runtime_dir: string;
-  readonly workspace_target: string;
-  readonly workspace_source: string;
-  readonly airlock: boolean;
-  readonly host_repo?: string;
-  readonly base_commit?: string;
-  readonly log: string;
-  readonly started_at: string;
-  readonly status: "starting" | "running" | "exited";
-  readonly exit_code?: number;
-};
+export const SandboxRecord = Schema.Struct({
+  id: Schema.String,
+  run_id: Schema.String,
+  supervisor_pid: Schema.Number,
+  runner: Schema.Literals(["bwrap", "podman", "kvm"]),
+  holder_pid: Schema.optionalKey(Schema.Number),
+  slot: Schema.optionalKey(Schema.String),
+  t3_mcp: Schema.Literals(["none", "allowlist"]),
+  host_socket: Schema.String,
+  control_socket: Schema.String,
+  runtime_dir: Schema.String,
+  workspace_target: Schema.String,
+  workspace_source: Schema.String,
+  airlock: Schema.Boolean,
+  host_repo: Schema.optionalKey(Schema.String),
+  base_commit: Schema.optionalKey(Schema.String),
+  log: Schema.String,
+  started_at: Schema.String,
+  status: Schema.Literals(["starting", "running", "exited"]),
+  exit_code: Schema.optionalKey(Schema.Number),
+});
+export type SandboxRecord = typeof SandboxRecord.Type;
+const decodeRecord = Schema.decodeUnknownSync(Schema.fromJsonString(SandboxRecord));
 
-export class ControlError extends Schema.TaggedError<ControlError>()("ControlError", {
+class ControlError extends Schema.TaggedError<ControlError>()("ControlError", {
   reason: Schema.Literals(["not_found", "not_running", "connect_failed", "bad_reply", "remote"]),
   detail: Schema.String,
 }) {}
 
-export const recordsDir = () => join(stateHome(), "sandboxes");
+const recordsDir = () => join(stateHome(), "sandboxes");
 export const recordPath = (id: string) => join(recordsDir(), `${id}.json`);
 
 /** Write a record through a temp file and `rename`, so readers never see half a file. */
@@ -54,7 +56,7 @@ export const writeRecord = (record: SandboxRecord) => {
 
 export const readRecord = (id: string) =>
   Effect.try({
-    try: () => JSON.parse(readFileSync(recordPath(id), "utf8")) as SandboxRecord,
+    try: () => decodeRecord(readFileSync(recordPath(id), "utf8")),
     catch: () => new ControlError({ reason: "not_found", detail: id }),
   });
 
@@ -64,7 +66,7 @@ export const listRecords = (): ReadonlyArray<SandboxRecord> => {
     .filter((name) => name.endsWith(".json"))
     .flatMap((name) => {
       try {
-        return [JSON.parse(readFileSync(join(recordsDir(), name), "utf8")) as SandboxRecord];
+        return [decodeRecord(readFileSync(join(recordsDir(), name), "utf8"))];
       } catch {
         return [];
       }
@@ -106,11 +108,15 @@ export const call = (socket: string, request: ControlRequest, timeoutMs = 30_000
               buffer += new TextDecoder().decode(chunk);
               const newline = buffer.indexOf("\n");
               if (newline === -1) return;
-              try {
-                resolve(JSON.parse(buffer.slice(0, newline)) as ControlReply);
-              } catch (error) {
-                reject(error);
-              }
+              const reply = parseJsonRecord(buffer.slice(0, newline));
+              if (reply?.["ok"] === true) resolve({ ok: true, result: reply["result"] });
+              else if (reply?.["ok"] === false)
+                resolve({
+                  ok: false,
+                  error: String(reply["error"]),
+                  ...(typeof reply["detail"] === "string" ? { detail: reply["detail"] } : {}),
+                });
+              else reject(new Error("bad_reply"));
               s.end();
             },
             close() {

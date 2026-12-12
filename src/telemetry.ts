@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Effect, Exit, Option, Schema } from "effect";
 
 import { WideEvent, type WideEventName, wideEventKeys } from "./spec";
-import { VERSION, nowIso, runId, sha256, stateHome } from "./util";
+import { VERSION, errorTag, isRecord, nowIso, runId, sha256, stateHome } from "./util";
 
 /** Raised when a row fails the host self-check. The row is never printed. */
 export class TelemetryRejected extends Schema.TaggedError<TelemetryRejected>()(
@@ -37,8 +37,8 @@ const SECRET_VALUE: ReadonlyArray<RegExp> = [
   /\btskey-[A-Za-z0-9-]{10,}/,
 ];
 
-export const isBannedKey = (key: string) => BANNED_KEY.test(key);
-export const isSecretValue = (value: string) => SECRET_VALUE.some((pattern) => pattern.test(value));
+const isBannedKey = (key: string) => BANNED_KEY.test(key);
+const isSecretValue = (value: string) => SECRET_VALUE.some((pattern) => pattern.test(value));
 
 /** Map a value that fails its pattern to `other`, as the fleet `keep()` helper does. */
 export const keep = (value: string) =>
@@ -75,14 +75,14 @@ const checkValue = (key: string, value: unknown): TelemetryRejected | undefined 
   return undefined;
 };
 
+const isWideEventName = (name: unknown): name is WideEventName =>
+  typeof name === "string" && Object.hasOwn(wideEventKeys, name);
+
 /** Check a row on the host before it is written: exact key set, names, values, then schema. */
 export const selfCheck = (row: Row) =>
   Effect.gen(function* () {
     const name = row["event"];
-    const expected =
-      typeof name === "string" && Object.hasOwn(wideEventKeys, name)
-        ? wideEventKeys[name as WideEventName]
-        : undefined;
+    const expected = isWideEventName(name) ? wideEventKeys[name] : undefined;
     const keys = Object.keys(row).toSorted();
     if (expected === undefined || keys.join(",") !== expected.join(",")) {
       const extra =
@@ -100,15 +100,17 @@ export const selfCheck = (row: Row) =>
     );
   });
 
-const sortKeys = (value: unknown): unknown => {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
-  const sorted: Row = {};
-  for (const key of Object.keys(value).toSorted()) sorted[key] = sortKeys((value as Row)[key]);
-  return sorted;
-};
+const sortKeys = (value: unknown): unknown =>
+  isRecord(value)
+    ? Object.fromEntries(
+        Object.keys(value)
+          .toSorted()
+          .map((key) => [key, sortKeys(value[key])]),
+      )
+    : value;
 
 /** Compact JSON with sorted keys. This is what `events.jsonl` holds. */
-export const formatLine = (row: Row) => JSON.stringify(sortKeys(row));
+const formatLine = (row: Row) => JSON.stringify(sortKeys(row));
 
 /** The journald form: `<3>` (priority err) when the work failed. */
 export const journalLine = (row: Row) => {
@@ -150,17 +152,25 @@ type Fields<N extends WideEventName> = {
   >[K];
 } & { run_id?: string };
 
-const isTimeout = (cause: unknown) =>
-  typeof cause === "object" &&
-  cause !== null &&
-  "_tag" in cause &&
-  /Timeout/.test(String(cause._tag));
+const errorType = (cause: unknown): string =>
+  keep(errorTag(cause) ?? (cause instanceof Error ? cause.name : "unknown"));
 
-const errorType = (cause: unknown): string => {
-  const tagged =
-    typeof cause === "object" && cause !== null && "_tag" in cause ? String(cause._tag) : undefined;
-  return keep(tagged ?? (cause instanceof Error ? cause.name : "unknown"));
+/** The envelope `outcome` for a finished body. `bag.outcome` lets a body claim "killed" or "denied". */
+const outcomeOf = (exit: Exit.Exit<unknown, unknown>, claimed: unknown, failure: unknown) => {
+  if (claimed === "killed") return "killed";
+  if (Exit.isSuccess(exit)) return claimed === "denied" ? "denied" : "success";
+  if (Exit.hasInterrupts(exit)) return "killed";
+  return /Timeout/.test(errorTag(failure) ?? "") ? "timeout" : "error";
 };
+
+const errorTypeOf = (exit: Exit.Exit<unknown, unknown>, claimed: unknown, failure: unknown) => {
+  if (Exit.isSuccess(exit)) return keep(typeof claimed === "string" ? claimed : "");
+  return Exit.hasInterrupts(exit) ? "interrupted" : errorType(failure);
+};
+
+/** Let a body claim "killed" or "denied" for an otherwise successful run. */
+export const claimOutcome = (fields: object, outcome: "killed" | "denied") =>
+  Object.assign(fields, { outcome });
 
 /**
  * Run `body` and emit one wide event when it ends, success or failure (Effect `onExit`).
@@ -178,11 +188,7 @@ export const withWideEvent = <N extends WideEventName, A, E, R>(
   return Effect.suspend(() => body(fields)).pipe(
     Effect.onExit((exit) => {
       const failure = Exit.isFailure(exit) ? Exit.findErrorOption(exit) : Option.none();
-      const interrupted = Exit.isFailure(exit) && Exit.hasInterrupts(exit);
-      const bag = fields as Row;
-      const denied = bag["outcome"] === "denied";
-      // A body that ended its own child on request (e.g. `down`) reports "killed".
-      const killed = bag["outcome"] === "killed";
+      const bag: Row = fields;
       const row: Row = {
         ...bag,
         event,
@@ -191,22 +197,8 @@ export const withWideEvent = <N extends WideEventName, A, E, R>(
         host: hostSlug(),
         started_at: startedAt,
         duration_ms: Math.max(0, Date.now() - started),
-        outcome: killed
-          ? "killed"
-          : Exit.isSuccess(exit)
-            ? denied
-              ? "denied"
-              : "success"
-            : interrupted
-              ? "killed"
-              : isTimeout(Option.getOrUndefined(failure))
-                ? "timeout"
-                : "error",
-        error_type: Exit.isSuccess(exit)
-          ? keep(typeof bag["error_type"] === "string" ? bag["error_type"] : "")
-          : interrupted
-            ? "interrupted"
-            : errorType(Option.getOrUndefined(failure)),
+        outcome: outcomeOf(exit, bag["outcome"], Option.getOrUndefined(failure)),
+        error_type: errorTypeOf(exit, bag["error_type"], Option.getOrUndefined(failure)),
         release: VERSION,
       };
       return emit(row, options.path).pipe(
@@ -227,8 +219,7 @@ export type Probe = {
   readonly timestampSeconds?: number;
 };
 
-export const textfileDir = () =>
-  process.env["OC_SANDBOX_TEXTFILE_DIR"] ?? join(stateHome(), "metrics");
+const textfileDir = () => process.env["OC_SANDBOX_TEXTFILE_DIR"] ?? join(stateHome(), "metrics");
 
 const METRIC = /^[a-z_][a-z0-9_]*$/;
 

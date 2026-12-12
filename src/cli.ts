@@ -34,7 +34,9 @@ import { eventsPath, withWideEvent, writeProm } from "./telemetry";
 import {
   VERSION,
   exec,
+  errorTag,
   isPidAlive,
+  isRecord,
   nowIso,
   parseTtl,
   runId,
@@ -48,22 +50,14 @@ import {
 // Output
 
 const describeError = (error: unknown) => {
-  if (typeof error === "object" && error !== null) {
-    const tag = "_tag" in error ? String(error._tag) : "Error";
-    const reason = "reason" in error ? String(error.reason) : undefined;
-    const detail =
-      "detail" in error
-        ? String(error.detail)
-        : "message" in error
-          ? String(error.message)
-          : undefined;
-    return {
-      error: tag,
-      ...(reason === undefined ? {} : { reason }),
-      ...(detail === undefined ? {} : { detail }),
-    };
-  }
-  return { error: String(error) };
+  if (!isRecord(error)) return { error: String(error) };
+  const reason = error["reason"];
+  const detail = [error["detail"], error["message"]].find((v) => typeof v === "string");
+  return {
+    error: errorTag(error) ?? "Error",
+    ...(typeof reason === "string" ? { reason } : {}),
+    ...(typeof detail === "string" ? { detail } : {}),
+  };
 };
 
 const print = (json: boolean, value: unknown) =>
@@ -668,6 +662,11 @@ export const doctor = Effect.gen(function* () {
   return { ok, checks };
 });
 
+const checkLabel = (c: { ok: boolean; required: boolean }) => {
+  if (c.ok) return "ok  ";
+  return c.required ? "FAIL" : "warn";
+};
+
 const doctorCommand = Command.make("doctor", { json }, (config) =>
   output(
     config.json,
@@ -680,9 +679,7 @@ const doctorCommand = Command.make("doctor", { json }, (config) =>
       Effect.map((result) =>
         config.json
           ? result
-          : result.checks
-              .map((c) => `${c.ok ? "ok  " : c.required ? "FAIL" : "warn"} ${c.name}: ${c.detail}`)
-              .join("\n"),
+          : result.checks.map((c) => `${checkLabel(c)} ${c.name}: ${c.detail}`).join("\n"),
       ),
     ),
   ),

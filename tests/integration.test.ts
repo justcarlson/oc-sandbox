@@ -142,6 +142,41 @@ describe.skipIf(!userns)("bwrap sandbox", () => {
     ]);
   }, 60_000);
 
+  it("refuses unsafe live grants and leaves the policy unchanged", async () => {
+    const ws = workdir();
+    let hostSocket = "";
+    const ready = Promise.withResolvers<void>();
+    const fiber = Effect.runFork(
+      up({
+        spec: spec({ workspace: ws }),
+        baseDir: ws,
+        id: "it-deny",
+        command: ["sleep", "30"],
+        eventsPath: join(ws, ".events"),
+        onReady: (record) => {
+          hostSocket = record.host_socket;
+          ready.resolve();
+        },
+      }),
+    );
+    void Effect.runPromise(Fiber.await(fiber)).then((exit) =>
+      ready.reject(new Error(`exited early: ${String(exit)}`)),
+    );
+    await ready.promise;
+    const refuse = (kind: string, value: string) =>
+      Effect.runPromise(
+        Effect.flip(call(hostSocket, { method: "allow", params: { kind, value } })),
+      );
+    expect((await refuse("port_out", "22")).detail).toContain("sensitive_port");
+    expect((await refuse("tool_mcp", "delegate_task")).detail).toContain("blocked_tool");
+    expect((await refuse("egress", "not a domain")).detail).toContain("bad_domain");
+    expect((await refuse("env", "TOKEN")).detail).toContain("env_requires_restart");
+    const status = await Effect.runPromise(call(hostSocket, { method: "status" }));
+    expect(JSON.stringify(status)).not.toContain("delegate_task");
+    await Effect.runPromise(call(hostSocket, { method: "down" }));
+    await Effect.runPromise(Fiber.await(fiber));
+  }, 60_000);
+
   it("moves a read-only mount out of a staging dir whose parent is a shared mount", () => {
     // Ubuntu's /run/user/<uid> is shared; `mount --move` refuses to move from under it.
     const root = workdir();

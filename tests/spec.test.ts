@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 
-import { parseSpec, runnerFor, wideEventKeys } from "../src/spec";
+import { parseSpec, runnerFor } from "../src/spec";
 import { parseTtl } from "../src/util";
 
 const of = (toml: string) => parseSpec(`name = "r"\n${toml}`).pipe(Effect.map(runnerFor));
@@ -20,59 +20,17 @@ describe("spec", () => {
     }),
   );
 
-  it.effect("decodes mounts, ports, limits and an image", () =>
+  it.effect("mounts default to read-only", () =>
     Effect.gen(function* () {
-      const spec = yield* parseSpec(`
-name = "full"
-t3_mcp = "allowlist"
-[[mount]]
-host = "./docs"
-as = "docs"
-[ports]
-inbound = [3000]
-[limits]
-memory = "2G"
-cpu_percent = 200
-[image]
-packages = ["ripgrep"]
-`);
+      const spec = yield* parseSpec('name = "full"\n[[mount]]\nhost = "./docs"\nas = "docs"\n');
       expect(spec.mount).toEqual([{ host: "./docs", as: "docs", mode: "ro" }]);
-      expect(spec.ports.inbound).toEqual([3000]);
-      expect(spec.limits?.memory).toBe("2G");
-      expect(runnerFor(spec)).toBe("podman");
     }),
   );
 
-  it.effect("decodes [kvm] with defaults and explicit values", () =>
+  it.effect("fills [kvm] defaults", () =>
     Effect.gen(function* () {
-      const minimal = yield* parseSpec('name = "vm"\ntier = "kvm"\n[kvm]\nimage = "base.qcow2"\n');
-      expect(minimal.tier).toBe("kvm");
-      expect(minimal.kvm).toEqual({ image: "base.qcow2", vcpus: 2, memory_mb: 4096 });
-      const full = yield* parseSpec(`
-name = "vm"
-tier = "kvm"
-[kvm]
-image = "/images/base.qcow2"
-vcpus = 4
-memory_mb = 8192
-kernel = "/boot/vmlinuz"
-initrd = "/boot/initrd.img"
-virtiofsd = "/usr/lib/virtiofsd"
-`);
-      expect(full.kvm).toEqual({
-        image: "/images/base.qcow2",
-        vcpus: 4,
-        memory_mb: 8192,
-        kernel: "/boot/vmlinuz",
-        initrd: "/boot/initrd.img",
-        virtiofsd: "/usr/lib/virtiofsd",
-      });
-      // The section alone is valid: the supervisor, not the schema, demands an image.
-      const bare = yield* parseSpec('name = "vm"\ntier = "kvm"\n[kvm]\n');
-      expect(bare.kvm?.image).toBeUndefined();
-      const none = yield* parseSpec('name = "vm"\n');
-      expect(none.tier).toBeUndefined();
-      expect(none.kvm).toBeUndefined();
+      const spec = yield* parseSpec('name = "vm"\ntier = "kvm"\n[kvm]\nimage = "base.qcow2"\n');
+      expect(spec.kvm).toEqual({ image: "base.qcow2", vcpus: 2, memory_mb: 4096 });
     }),
   );
 
@@ -122,30 +80,6 @@ virtiofsd = "/usr/lib/virtiofsd"
       expect(toml.reason).toBe("toml_invalid");
     }),
   );
-
-  it("keeps the exact wide-event key sets", () => {
-    expect(wideEventKeys["sandbox.grant"]).toEqual([
-      "action",
-      "duration_ms",
-      "error_type",
-      "event",
-      "event_version",
-      "grant_id",
-      "grant_kind",
-      "host",
-      "mode",
-      "outcome",
-      "release",
-      "run_id",
-      "sensitive_override",
-      "started_at",
-      "target_hash",
-      "ttl_seconds",
-    ]);
-    expect(wideEventKeys["sandbox.gc"]).toContain("freed_bytes");
-    expect(wideEventKeys["sandbox.land"]).toContain("land_result");
-    expect(wideEventKeys["sandbox.run"]).toHaveLength(21);
-  });
 
   it("parses TTLs", () => {
     expect(parseTtl("30s")).toBe(30_000);

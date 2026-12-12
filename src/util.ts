@@ -64,10 +64,42 @@ export const execOk = (argv: ReadonlyArray<string>, options: ExecOptions = {}) =
 
 export const which = (name: string) => Bun.which(name) ?? undefined;
 
-export const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** A 16-hex-digit SHA-256 prefix, for values that must not leave the host. */
-export const hash16 = (value: string) => (value === "" ? "" : sha256(value).slice(0, 16));
+/** Keep only the string-valued entries of an untrusted object. */
+export const stringRecord = (value: unknown): Record<string, string> => {
+  const out: Record<string, string> = {};
+  if (isRecord(value)) {
+    for (const [key, item] of Object.entries(value)) if (typeof item === "string") out[key] = item;
+  }
+  return out;
+};
+
+/** Parse JSON text; `undefined` when it is not valid JSON, else the value in a box (it may be `null`). */
+export const parseJson = (text: string): { readonly value: unknown } | undefined => {
+  try {
+    return { value: JSON.parse(text) };
+  } catch {
+    return undefined;
+  }
+};
+
+/** Parse one JSON object; `undefined` for bad JSON or a non-object. */
+export const parseJsonRecord = (text: string): Record<string, unknown> | undefined => {
+  const parsed = parseJson(text);
+  return parsed !== undefined && isRecord(parsed.value) ? parsed.value : undefined;
+};
+
+/** The `_tag` of a tagged error, if `error` has one. */
+export const errorTag = (error: unknown) =>
+  isRecord(error) && "_tag" in error ? String(error["_tag"]) : undefined;
+
+/** `Authorization` header value for the sandbox OpenCode server's own password. */
+export const basicAuth = (password: string) =>
+  `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
+
+export const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
 export const runId = () => randomUUID().replaceAll("-", "");
 

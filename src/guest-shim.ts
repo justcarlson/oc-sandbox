@@ -16,6 +16,7 @@
 import { join } from "node:path";
 
 import { type Listener, relay } from "./relay";
+import { parseJsonRecord } from "./util";
 
 export const GUEST_VERSION = "0.1.0";
 
@@ -31,6 +32,19 @@ export type ShimCommand =
   | { readonly op: "close"; readonly dir: "in" | "out"; readonly port: number }
   | { readonly op: "ping" }
   | { readonly op: "start" };
+
+const isDir = (value: unknown): value is "in" | "out" => value === "in" || value === "out";
+
+/** Parse one control line into a command; `undefined` when it is not one. */
+const parseCommand = (line: string): ShimCommand | undefined => {
+  const raw = parseJsonRecord(line);
+  if (raw === undefined) return undefined;
+  const { op, dir, port } = raw;
+  if (op === "ping" || op === "start") return { op };
+  if ((op === "open" || op === "close") && isDir(dir) && typeof port === "number")
+    return { op, dir, port };
+  return undefined;
+};
 
 /** How long the guest waits for the host's `start` before it runs the workload anyway. */
 export const START_TIMEOUT_MS = 60_000;
@@ -119,7 +133,8 @@ export const startGuest = (options: Pick<Options, "sockDir" | "guestDir">) => {
             buffer = buffer.slice(newline + 1);
             let ok = false;
             try {
-              ok = apply(JSON.parse(line) as ShimCommand);
+              const command = parseCommand(line);
+              ok = command !== undefined && apply(command);
             } catch {
               ok = false;
             }

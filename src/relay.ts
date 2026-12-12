@@ -10,7 +10,7 @@ export type Endpoint =
 const MAX_BUFFER = 16 * 1024 * 1024;
 
 /** Buffers writes until the socket drains, so a slow peer does not lose data. */
-export class Writer {
+class Writer {
   private queue: Array<Uint8Array> = [];
   private ending = false;
   private size = 0;
@@ -82,7 +82,7 @@ const dial = (endpoint: Endpoint, side: Socket<Side>) => {
   const handlers = {
     open(peer: Socket<Side>) {
       peer.data.peer = side;
-      peer.data.writer = new Writer(peer as Socket<unknown>);
+      peer.data.writer = new Writer(peer);
       peer.data.peerWriter = side.data.writer;
     },
     data(peer: Socket<Side>, chunk: Uint8Array) {
@@ -126,7 +126,7 @@ export const relay = (
   const handlers = {
     open(client: Socket<Side>) {
       client.data = { early: [], closed: false, first: true };
-      client.data.writer = new Writer(client as Socket<unknown>);
+      client.data.writer = new Writer(client);
       if (options.handshake !== undefined) return;
       const to = target();
       if (to === undefined) {
@@ -193,17 +193,21 @@ export const relay = (
   };
 
   let server: TCPSocketListener<Side> | UnixSocketListener<Side>;
+  let endpoint: Endpoint;
   if ("unix" in listen) {
     rmSync(listen.unix, { force: true });
     server = Bun.listen<Side>({ unix: listen.unix, socket: handlers });
     chmodSync(listen.unix, options.socketMode ?? 0o600);
+    endpoint = listen;
   } else {
-    server = Bun.listen<Side>({ hostname: listen.hostname, port: listen.port, socket: handlers });
+    const tcp = Bun.listen<Side>({
+      hostname: listen.hostname,
+      port: listen.port,
+      socket: handlers,
+    });
+    server = tcp;
+    endpoint = { hostname: listen.hostname, port: tcp.port };
   }
-  const endpoint: Endpoint =
-    "unix" in listen
-      ? listen
-      : { hostname: listen.hostname, port: (server as TCPSocketListener<Side>).port };
   return {
     endpoint,
     stop: () => {

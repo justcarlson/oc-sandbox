@@ -16,7 +16,7 @@ const DEFAULT_IMAGE: ImageSpec = {
 const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
 /** The Containerfile for an `[image]` spec. The guest shim needs glibc, so use a glibc base. */
-export const containerfile = (spec: SandboxSpec): string => {
+const containerfile = (spec: SandboxSpec): string => {
   const image = spec.image ?? DEFAULT_IMAGE;
   const packages = [...image.packages, ...(spec.gui ? ["xvfb", "xauth"] : [])];
   const lines = [`FROM ${image.base}`];
@@ -35,7 +35,7 @@ export const containerfile = (spec: SandboxSpec): string => {
 };
 
 /** Content-addressed tag: the SHA-256 of the rendered Containerfile. */
-export const imageTag = (spec: SandboxSpec) =>
+const imageTag = (spec: SandboxSpec) =>
   `localhost/oc-sandbox:${sha256(containerfile(spec)).slice(0, 16)}`;
 
 /** Build the image once per content hash; later runs reuse the cached layers. */

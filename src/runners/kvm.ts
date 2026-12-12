@@ -46,7 +46,7 @@ import type { KvmSpec, SandboxSpec } from "../spec";
 import { execOk, sha256, which } from "../util";
 import { GUEST, type RunnerInput, sandboxEnv } from "./common";
 
-export class KvmError extends Schema.TaggedError<KvmError>()("KvmError", {
+class KvmError extends Schema.TaggedError<KvmError>()("KvmError", {
   reason: Schema.Literals(["overlay_failed", "helpers_failed"]),
   detail: Schema.String,
 }) {}
@@ -56,11 +56,9 @@ export const VHOST_VSOCK_DEVICE = "/dev/vhost-vsock";
 export const QEMU_BINARY = "qemu-system-x86_64";
 
 /** Where the host side of the vsock bridges listens, as seen from the guest (`VMADDR_CID_HOST`). */
-export const HOST_CID = 2;
-/** The workload's control port inside the guest, reached through `guest/control.sock`. */
-export const KVM_CONTROL_GUEST_PORT = 4096;
+const HOST_CID = 2;
 /** The cfg share is read-only; `OPENCODE_CONFIG` points into it. */
-export const KVM_GUEST = { cfg: "/run/oc-sandbox/cfg" } as const;
+const KVM_GUEST = { cfg: "/run/oc-sandbox/cfg" } as const;
 
 /** A `[kvm]` section with every default applied and every path absolute. */
 export type KvmConfig = {
@@ -84,7 +82,7 @@ export type KvmShare = {
 };
 
 /** The vsock ports that carry each channel. They are random per sandbox; see `kvmPlan`. */
-export type KvmPorts = {
+type KvmPorts = {
   readonly shim: number;
   readonly llm: number;
   readonly egress: number;
@@ -243,7 +241,7 @@ export const kvmOverlayArgs = (base: string, overlay: string): ReadonlyArray<str
   overlay,
 ];
 
-export const virtiofsSocket = (input: RunnerInput, tag: ShareTag) =>
+const virtiofsSocket = (input: RunnerInput, tag: ShareTag) =>
   join(input.paths.root, "kvm", `virtiofs-${tag}.sock`);
 
 /** `virtiofsd` argv for one share. It runs unprivileged in its own user namespace. */
@@ -388,7 +386,7 @@ export type BootManifest = {
     /**
      * The guest vsock port the host dials (`bridgeArgs` uses the same `plan.ports.control`). The
      * guest bridges it to `guest_dir/control.sock`, which the relay forwards to the workload's
-     * local TCP port (`KVM_CONTROL_GUEST_PORT`, 4096).
+     * local TCP port (4096).
      */
     readonly control_port: number;
     readonly sock_dir: string;
