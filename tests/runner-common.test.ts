@@ -26,6 +26,16 @@ const inputFor = (fields: Record<string, unknown> = {}, extra: Partial<RunnerInp
     ...extra,
   }) satisfies RunnerInput;
 
+const webPermissions = [
+  { action: "websearch", resource: "*", effect: "deny" },
+  { action: "webfetch", resource: "*", effect: "deny" },
+];
+
+const webPolicies = [
+  { action: "websearch.use", resource: "*", effect: "deny" },
+  { action: "tool.use", resource: "webfetch:*", effect: "deny" },
+];
+
 describe("opencode config (v2)", () => {
   it("K4: lists only the sandbox provider, through the local gate", () => {
     const config = opencodeConfig(spec());
@@ -40,10 +50,28 @@ describe("opencode config (v2)", () => {
     expect(config["policies"]).toEqual([
       { action: "provider.use", resource: "*", effect: "deny" },
       { action: "provider.use", resource: "oc-sandbox", effect: "allow" },
+      ...webPolicies,
     ]);
     expect(config["model"]).toBe("oc-sandbox/qwen3.8-flash-next-abliterated");
     // The v1 key must be gone: v2 ignores or rejects it.
     expect(config).not.toHaveProperty("provider");
+  });
+
+  it("K4: turns off built-in websearch and webfetch with an llm", () => {
+    const config = opencodeConfig(spec());
+    expect(config["websearch"]).toBe(false);
+    expect(config["permissions"]).toEqual(webPermissions);
+    expect(config["policies"]).toEqual(expect.arrayContaining(webPolicies));
+  });
+
+  it("K4: turns off built-in websearch and webfetch without an llm", () => {
+    const bare = Schema.decodeUnknownSync(SandboxSpec)({ name: "unit" });
+    expect(bare.llm).toBeUndefined();
+    const config = opencodeConfig(bare);
+    expect(config["websearch"]).toBe(false);
+    expect(config["permissions"]).toEqual(webPermissions);
+    expect(config["policies"]).toEqual(webPolicies);
+    expect(config).not.toHaveProperty("providers");
   });
 });
 
