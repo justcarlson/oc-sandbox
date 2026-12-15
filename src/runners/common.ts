@@ -79,12 +79,26 @@ export const sandboxEnv = (input: RunnerInput): Record<string, string> => {
   return env;
 };
 
+const WEB_PERMISSIONS = [
+  { action: "websearch", resource: "*", effect: "deny" },
+  { action: "webfetch", resource: "*", effect: "deny" },
+] as const;
+
+const WEB_POLICIES = [
+  { action: "websearch.use", resource: "*", effect: "deny" },
+  { action: "tool.use", resource: "webfetch:*", effect: "deny" },
+] as const;
+
 /** The OpenCode config the sandbox sees: models through llm.sock, MCP through mcp.sock. */
 export const opencodeConfig = (spec: SandboxSpec) => {
   const config: Record<string, unknown> = {
     $schema: "https://opencode.ai/config.json",
     autoupdate: false,
     share: "disabled",
+    // Built-in web search and fetch use OpenCode's own providers, outside the sandbox's gates.
+    websearch: false,
+    permissions: WEB_PERMISSIONS,
+    policies: WEB_POLICIES,
   };
   if (spec.llm !== undefined) {
     // OpenCode v2 format: `providers` (plural), `package` and `settings`, plus `policies` that deny
@@ -100,6 +114,7 @@ export const opencodeConfig = (spec: SandboxSpec) => {
     config["policies"] = [
       { action: "provider.use", resource: "*", effect: "deny" },
       { action: "provider.use", resource: "oc-sandbox", effect: "allow" },
+      ...WEB_POLICIES,
     ];
     const first = spec.llm.models[0];
     if (first !== undefined) config["model"] = `oc-sandbox/${first}`;
