@@ -1,4 +1,9 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "@effect/vitest";
+import { Effect, Schema } from "effect";
 
 import {
   PolicyStore,
@@ -7,8 +12,10 @@ import {
   filterToolsResult,
   llmDecision,
   parseConnect,
+  startPlane,
 } from "../src/socket-plane";
-import type { CapabilityPolicy } from "../src/spec";
+import { type CapabilityPolicy, SandboxSpec } from "../src/spec";
+import { policyFromSpec } from "../src/supervisor";
 
 const policy: CapabilityPolicy = {
   models: ["claude-sonnet"],
@@ -21,7 +28,56 @@ const policy: CapabilityPolicy = {
 
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 
+it("starts with no capabilities and filters forbidden tools and ports from explicit policy", () => {
+  const decode = Schema.decodeUnknownSync(SandboxSpec);
+  const defaults = decode({ name: "default" });
+  expect(defaults.env).toEqual({});
+  expect(policyFromSpec(defaults)).toEqual({
+    models: [],
+    llm_paths: [],
+    egress_domains: [],
+    mcp_tools: [],
+    ports_in: [],
+    ports_out: [],
+  } satisfies CapabilityPolicy);
+  const explicit = decode({
+    name: "explicit",
+    mcp: { tools: ["read_doc", "delegate_task"] },
+    ports: { outbound: [3000, 22] },
+  });
+  expect(policyFromSpec(explicit)).toMatchObject({ mcp_tools: ["read_doc"], ports_out: [3000] });
+});
+
 describe("MCP filter", () => {
+  it("rejects malformed RPC batches before routing any messages", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-mcp-"));
+    const plane = Effect.runSync(
+      startPlane({ sockDir: dir, guestDir: dir, policy: new PolicyStore(policy) }),
+    );
+    try {
+      const post = (body: unknown) =>
+        fetch("http://localhost/mcp", {
+          unix: join(dir, "mcp.sock"),
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+      const list = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+      for (const invalid of [null, [], [list, null], { method: 1 }]) {
+        const response = await post(invalid);
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ error: { code: -32600 } });
+      }
+      expect((await post(list)).status).toBe(503); // Valid, but no upstream configured.
+      const denied = await post([
+        { ...list, method: "tools/call", params: { name: "write_file" } },
+      ]);
+      expect(await denied.json()).toMatchObject([{ id: 1, error: { code: -32601 } }]);
+    } finally {
+      plane.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("drops tools that are not allowlisted or are hard-blocked from tools/list", () => {
     const message = {
       jsonrpc: "2.0",

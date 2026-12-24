@@ -29,7 +29,7 @@ import {
   which,
 } from "./util";
 
-class SlotError extends Schema.TaggedError<SlotError>()("SlotError", {
+export class SlotError extends Schema.TaggedError<SlotError>()("SlotError", {
   reason: Schema.Literals([
     "bad_slot",
     "busy",
@@ -155,9 +155,9 @@ export const parseServeFlags = (args: ReadonlyArray<string>) => {
   const options = Object.fromEntries(
     args.map((arg) => {
       const at = arg.indexOf("=");
-      return [arg.slice(2, at), arg.slice(at + 1)];
+      return [arg.slice(2, at), arg.slice(at + 1)] as const;
     }),
-  ) as Record<string, string | undefined>;
+  );
   const port = Number(options["port"]);
   if (
     options["hostname"] !== "127.0.0.1" ||

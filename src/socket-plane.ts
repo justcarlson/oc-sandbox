@@ -202,12 +202,14 @@ export const egressHandshake =
 // ---------------------------------------------------------------------------
 // mcp.sock (L7 JSON-RPC filter)
 
-type JsonRpc = {
-  readonly jsonrpc?: string;
-  readonly id?: unknown;
-  readonly method?: string;
-  readonly params?: unknown;
-};
+const JsonRpc = Schema.Struct({
+  jsonrpc: Schema.optionalKey(Schema.String),
+  id: Schema.optionalKey(Schema.Unknown),
+  method: Schema.optionalKey(Schema.String),
+  params: Schema.optionalKey(Schema.Unknown),
+});
+type JsonRpc = typeof JsonRpc.Type;
+const isBatch = Schema.is(Schema.NonEmptyArray(JsonRpc));
 
 const toolName = (message: JsonRpc) =>
   typeof message.params === "object" && message.params !== null && "name" in message.params
@@ -288,7 +290,14 @@ const mcpHandler =
           error: { code: -32700, message: "parse error" },
         });
       }
-      const messages = (Array.isArray(parsed) ? parsed : [parsed]) as ReadonlyArray<JsonRpc>;
+      const messages: unknown = Array.isArray(parsed) ? parsed : [parsed];
+      if (!isBatch(messages)) {
+        return jsonResponse(400, {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "invalid request" },
+        });
+      }
       const denied = deniedCalls(messages, allow());
       if (denied.length > 0) {
         const errors = denied.map((m) => ({

@@ -7,6 +7,7 @@ import { Effect, Schema } from "effect";
 export const VERSION = "0.1.0";
 
 export class CommandFailed extends Schema.TaggedError<CommandFailed>()("CommandFailed", {
+  reason: Schema.Literal("nonzero_exit"),
   command: Schema.String,
   exit_code: Schema.Number,
   stderr: Schema.String,
@@ -54,6 +55,7 @@ export const execOk = (argv: ReadonlyArray<string>, options: ExecOptions = {}) =
         ? Effect.succeed(result)
         : Effect.fail(
             new CommandFailed({
+              reason: "nonzero_exit",
               command: argv[0] ?? "",
               exit_code: result.code,
               stderr: result.stderr.slice(-2000),

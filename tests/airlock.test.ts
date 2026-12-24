@@ -214,8 +214,12 @@ describe("airlock", () => {
         });
       }
       git(dest, "config", "core.fsmonitor", `touch ${marker}`);
+      const index = join(dest, ".git", "index");
+      writeFileSync(index, "untrusted index");
       writeFileSync(join(dest, "x.txt"), "x\n");
       yield* land({ id: "t3", hostRepo: repo, workspace: dest, baseCommit: base.baseCommit });
+      expect(git(repo, "show", "refs/sandbox/t3/oc-sandbox-uncommitted:x.txt")).toBe("x");
+      expect(readFileSync(index, "utf8")).toBe("untrusted index");
       expect(existsSync(marker)).toBe(false);
     }),
   );

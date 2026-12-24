@@ -188,7 +188,10 @@ export type SlotLease = typeof SlotLease.Type;
 const Token = Schema.String.pipe(Schema.check(Schema.isPattern(/^[A-Za-z0-9_.:-]{0,80}$/)));
 const RunIdField = Schema.String.pipe(Schema.check(Schema.isPattern(/^[0-9a-f]{32}$/)));
 /** `FixedString(64)` in ClickHouse: a full SHA-256, or 64 zeros for "no value". */
-const Hash64 = Schema.String.pipe(Schema.check(Schema.isPattern(/^[0-9a-f]{64}$/)));
+export const Hash64 = Schema.String.pipe(
+  Schema.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+  Schema.brand("Hash64"),
+);
 const Count = Schema.Number.pipe(Schema.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)));
 const StartedAt = Schema.String.pipe(
   Schema.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)),

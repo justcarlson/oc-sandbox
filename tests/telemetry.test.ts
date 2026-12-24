@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -85,6 +85,38 @@ describe("wide-event self-check", () => {
       expect(journalLine(grantRow())).not.toContain("<3>");
     }),
   );
+
+  it("prints failures only on opt-in and keeps the journal prefix off disk", () => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-sbx-journal-"));
+    const row = grantRow({ outcome: "error", error_type: "MountError" });
+    const line = JSON.stringify(row, Object.keys(row).toSorted()) + "\n";
+    try {
+      for (const flag of ["0", "1"]) {
+        const path = join(dir, flag);
+        const result = Bun.spawnSync(
+          [
+            "bun",
+            "-e",
+            `
+          import { Effect } from "effect";
+          import { emit } from "./src/telemetry";
+          await Effect.runPromise(emit(await Bun.stdin.json(), process.argv[1]));
+        `,
+            path,
+          ],
+          {
+            env: { ...process.env, OC_SANDBOX_EVENTS_STDOUT: flag },
+            stdin: Buffer.from(JSON.stringify(row)),
+          },
+        );
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+        expect(readFileSync(path, "utf8")).toBe(line);
+        expect(result.stdout.toString()).toBe(flag === "1" ? `<3>${line}` : "");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it.effect("emits one event per run, with the outcome taken from the exit", () =>
     Effect.gen(function* () {

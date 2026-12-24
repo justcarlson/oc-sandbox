@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { Effect, Exit, Option, Schema } from "effect";
 
-import { WideEvent, type WideEventName, wideEventKeys } from "./spec";
+import { Hash64, WideEvent, type WideEventName, wideEventKeys } from "./spec";
 import { VERSION, errorTag, isRecord, nowIso, runId, sha256, stateHome } from "./util";
 
 /** Raised when a row fails the host self-check. The row is never printed. */
@@ -47,7 +47,7 @@ export const keep = (value: string) =>
 type Row = Record<string, unknown>;
 
 /** 64-hex SHA-256 of a value that must not leave the host; 64 zeros for "no value". */
-export const hash64 = (value: string) => (value === "" ? "0".repeat(64) : sha256(value));
+export const hash64 = (value: string) => Hash64.make(value === "" ? "0".repeat(64) : sha256(value));
 
 /** `os.hostname()` clamped to a slug. */
 export const hostSlug = (name: string = hostname()) => {

@@ -4,3 +4,23 @@ useDefault = true
 [allowlist]
 description = "Dependencies and build output are not scanned"
 paths = ['''node_modules/''', '''dist/''', '''bun\.lock''']
+
+[[rules]]
+id = "personal-home"
+description = "Use /home/user or /Users/user for examples"
+# Capture only the name. The default global allowlist skips full Linux home paths.
+regex = '''/(?:home|Users)/([a-zA-Z0-9_.-]+)'''
+[[rules.allowlists]]
+regexes = ['''^user$''']
+
+[[rules]]
+id = "personal-email"
+description = "Use reserved example domains"
+regex = '''(?i)\b[a-z0-9_+.-]+@[a-z0-9.-]+\.[a-z]{2,}\b'''
+[[rules.allowlists]]
+regexes = ['''(?i)@(example\.(com|org|net)|[a-z0-9.-]+\.(invalid|test|example))$''']
+
+[[rules]]
+id = "private-tailnet"
+description = "Keep tailnet DNS names private"
+regex = '''(?i)\b[a-z0-9.-]+\.ts\.net\b'''

@@ -2,7 +2,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Schema } from "effect";
 
+import { bwrapCommand } from "../src/runners/bwrap";
 import { opencodeConfig, sandboxEnv, type RunnerInput } from "../src/runners/common";
+import { podmanArgs } from "../src/runners/podman";
 import { SandboxSpec } from "../src/spec";
 import { sandboxPaths } from "../src/util";
 
@@ -35,6 +37,56 @@ const webPolicies = [
   { action: "websearch.use", resource: "*", effect: "deny" },
   { action: "tool.use", resource: "webfetch:*", effect: "deny" },
 ];
+
+describe("runner isolation", () => {
+  const objects = "/home/user/app/.git/objects";
+  const input = inputFor(
+    { env: { SSH_AUTH_SOCK: "/agent", SAFE: "yes" } },
+    { hostObjects: objects },
+  );
+  const { paths, home } = input;
+
+  it("bwrap isolates network, credentials and the writable guest object store", () => {
+    const command = bwrapCommand(input, { cgroup: false });
+    const args = command.slice(command.indexOf("bwrap"), command.indexOf("--"));
+    expect(args).toContain("--unshare-all");
+    expect(args).not.toContain("--share-net");
+    expect(args).toContain("--clearenv");
+    expect(args).not.toContain("--cap-add");
+    expect(args).not.toContain("SSH_AUTH_SOCK");
+    const options = args.join("\0");
+    for (const tuple of [
+      ["--cap-drop", "ALL"],
+      ["--tmpfs", home],
+      ["--setenv", "SAFE", "yes"],
+      ["--ro-bind", paths.sockDir, "/run/oc-sandbox/sock"],
+      ["--ro-bind", paths.config, "/run/oc-sandbox/opencode.json"],
+      ["--ro-bind", objects, "/run/oc-sandbox/host-objects"],
+    ])
+      expect(options).toContain(tuple.join("\0") + "\0");
+    expect(
+      args.some((arg, i) => arg.startsWith("--") && arg.includes("bind") && args[i + 1] === home),
+    ).toBe(false);
+  });
+
+  it("Podman isolates network, credentials and the writable guest object store", () => {
+    const command = podmanArgs(input, "test-image");
+    const args = command.slice(0, command.indexOf("test-image"));
+    expect(
+      args.filter((arg) => /^--(net|cap-|privileged|security-opt)/.test(arg)).toSorted(),
+    ).toEqual(["--cap-drop=ALL", "--network=none", "--security-opt=no-new-privileges"]);
+    expect(args).toContain("--read-only");
+    expect(args).toContain("--userns=keep-id");
+    expect(args).toContain(`--tmpfs=${home}:rw,nosuid,nodev,mode=0700`);
+    expect(args).toContain("--env=SAFE=yes");
+    expect(
+      args.some((arg) => arg.includes("SSH_AUTH_SOCK") || arg.startsWith(`--volume=${home}:`)),
+    ).toBe(false);
+    expect(args).toContain(`--volume=${paths.sockDir}:/run/oc-sandbox/sock:ro`);
+    expect(args).toContain(`--volume=${paths.config}:/run/oc-sandbox/opencode.json:ro`);
+    expect(args).toContain(`--volume=${objects}:/run/oc-sandbox/host-objects:ro`);
+  });
+});
 
 describe("opencode config (v2)", () => {
   it("K4: lists only the sandbox provider, through the local gate", () => {
