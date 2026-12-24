@@ -8,9 +8,10 @@ paths = ['''node_modules/''', '''dist/''', '''bun\.lock''']
 [[rules]]
 id = "personal-home"
 description = "Use /home/user or /Users/user for examples"
-regex = '''/(?:home|Users)/[a-zA-Z0-9_.-]+'''
+# Capture only the name. The default global allowlist skips full Linux home paths.
+regex = '''/(?:home|Users)/([a-zA-Z0-9_.-]+)'''
 [[rules.allowlists]]
-regexes = ['''^/(home|Users)/user$''']
+regexes = ['''^user$''']
 
 [[rules]]
 id = "personal-email"
