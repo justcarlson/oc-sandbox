@@ -10,6 +10,7 @@
     "typescript/ban-ts-comment": "error",
     // Type-aware (`oxlint --type-aware`, needs oxlint-tsgolint): AI-slop guards.
     "typescript/no-unsafe-type-assertion": "error",
+    "typescript/switch-exhaustiveness-check": "error",
     "typescript/no-floating-promises": "error",
     "typescript/no-misused-promises": "error",
     "typescript/no-unnecessary-type-assertion": "error",
@@ -38,9 +39,37 @@
   },
   "overrides": [
     {
+      "files": ["src/**"],
+      "rules": {
+        "typescript/consistent-type-assertions": ["error", { "assertionStyle": "never" }],
+        "typescript/no-unsafe-assignment": "error",
+        "typescript/no-unsafe-member-access": "error",
+        "typescript/no-unsafe-argument": "error",
+        "typescript/no-unsafe-return": "error",
+        "typescript/no-unsafe-call": "error",
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "regex": "^(node:)?(child_process|http|https|http2|tls|dgram)(/|$)",
+                "message": "Use Bun for subprocesses and sockets.",
+              },
+              {
+                "regex": "^(node:)?net$",
+                "allowImportNames": ["isIP"],
+                "message": "Use Bun for sockets.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
       // Tests parse JSON replies and fixtures; casting them is how tests assert on shape.
       "files": ["tests/**"],
       "rules": {
+        "no-restricted-imports": ["error", "bun:test", "node:test", "vitest"],
         "typescript/no-unsafe-type-assertion": "off",
         "typescript/restrict-template-expressions": "off",
         "typescript/no-unnecessary-condition": "off",

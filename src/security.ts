@@ -10,7 +10,7 @@ import { Effect, Schema } from "effect";
  * Host paths that no sandbox may mount or read, relative to `$HOME`.
  * A trailing `*` matches any suffix in the last segment.
  */
-const SENSITIVE_PATHS: ReadonlyArray<string> = [
+const SENSITIVE_PATHS: ReadonlyArray<`~/${string}`> = [
   "~/.ssh",
   "~/.gnupg",
   "~/.local/share/keyrings",

@@ -167,11 +167,27 @@ describe.skipIf(!userns)("bwrap sandbox", () => {
       Effect.runPromise(
         Effect.flip(call(hostSocket, { method: "allow", params: { kind, value } })),
       );
+    const empty = {
+      mounts: [],
+      grants: [],
+      policy: {
+        models: [],
+        llm_paths: [],
+        egress_domains: [],
+        mcp_tools: [],
+        ports_in: [],
+        ports_out: [],
+      },
+    };
+    expect(await Effect.runPromise(call(hostSocket, { method: "status" }))).toMatchObject(empty);
+    expect((await refuse("mount", homedir())).detail).toContain("sensitive_path");
+    expect((await refuse("tool_bin", homedir())).detail).toContain("sensitive_path");
     expect((await refuse("port_out", "22")).detail).toContain("sensitive_port");
     expect((await refuse("tool_mcp", "delegate_task")).detail).toContain("blocked_tool");
     expect((await refuse("egress", "not a domain")).detail).toContain("bad_domain");
     expect((await refuse("env", "TOKEN")).detail).toContain("env_requires_restart");
     const status = await Effect.runPromise(call(hostSocket, { method: "status" }));
+    expect(status).toMatchObject(empty);
     expect(JSON.stringify(status)).not.toContain("delegate_task");
     await Effect.runPromise(call(hostSocket, { method: "down" }));
     await Effect.runPromise(Fiber.await(fiber));

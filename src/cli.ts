@@ -12,7 +12,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { BunRuntime, BunServices } from "@effect/platform-bun";
-import { Effect, Option } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
 import { land } from "./airlock";
@@ -20,6 +20,7 @@ import { callSandbox, isLive, listRecords, readRecord, recordPath } from "./cont
 import { KVM_DEVICE, QEMU_BINARY, VHOST_VSOCK_DEVICE, hostProbe } from "./runners/kvm";
 import {
   isSlotName,
+  SlotError,
   leasePath,
   readLease,
   slotServe,
@@ -48,6 +49,21 @@ import {
 
 // ---------------------------------------------------------------------------
 // Output
+
+class UpFailed extends Schema.TaggedError<UpFailed>()("UpFailed", {
+  reason: Schema.Literals(["opencode_not_ready", "supervisor_exited", "boot_timeout"]),
+  detail: Schema.String,
+}) {}
+
+class LandError extends Schema.TaggedError<LandError>()("LandError", {
+  reason: Schema.Literal("no_airlock"),
+  detail: Schema.String,
+}) {}
+
+class BuildError extends Schema.TaggedError<BuildError>()("BuildError", {
+  reason: Schema.Literals(["source_missing", "compile_failed"]),
+  detail: Schema.String,
+}) {}
 
 const describeError = (error: unknown) => {
   if (!isRecord(error)) return { error: String(error) };
@@ -181,7 +197,7 @@ const upCommand = Command.make(
     if (opts.slot !== undefined && !isSlotName(opts.slot)) {
       return output(
         config.json,
-        Effect.fail({ _tag: "SlotError", reason: "bad_slot", detail: opts.slot }),
+        Effect.fail(new SlotError({ reason: "bad_slot", detail: opts.slot })),
       );
     }
     if (config.foreground) return output(config.json, supervise(config.spec, opts));
@@ -224,20 +240,23 @@ const upCommand = Command.make(
                 waitForUpstreamReady(lease.control_socket, lease.sandbox_password),
               );
               if (!readyUp) {
-                return yield* Effect.fail({ _tag: "UpFailed", detail: "opencode_not_ready" });
+                return yield* new UpFailed({
+                  reason: "opencode_not_ready",
+                  detail: "opencode_not_ready",
+                });
               }
             }
             return record.value;
           }
           if (child.exitCode !== null) {
-            return yield* Effect.fail({
-              _tag: "UpFailed",
+            return yield* new UpFailed({
+              reason: "supervisor_exited",
               detail: readTail(join(logDir, `${id}.supervisor.log`)),
             });
           }
           yield* Effect.sleep(50);
         }
-        return yield* Effect.fail({ _tag: "UpFailed", detail: "boot_timeout" });
+        return yield* new UpFailed({ reason: "boot_timeout", detail: "boot_timeout" });
       }),
     );
   },
@@ -406,7 +425,7 @@ const landSandbox = (id: string, allowTripwires: boolean) =>
   Effect.gen(function* () {
     const record = yield* readRecord(id);
     if (record.host_repo === undefined || record.base_commit === undefined) {
-      return yield* Effect.fail({ _tag: "LandError", reason: "no_airlock", detail: id });
+      return yield* new LandError({ reason: "no_airlock", detail: id });
     }
     const hostRepo = record.host_repo;
     const baseCommit = record.base_commit;
@@ -697,8 +716,8 @@ const buildGuestCommand = Command.make(
       Effect.gen(function* () {
         const source = join(dirname(fileURLToPath(import.meta.url)), "guest-shim.ts");
         if (!existsSync(source))
-          return yield* Effect.fail({
-            _tag: "BuildError",
+          return yield* new BuildError({
+            reason: "source_missing",
             detail: "guest source not found; build from a checkout",
           });
         mkdirSync(dirname(config.out), { recursive: true, mode: 0o755 });
@@ -713,7 +732,7 @@ const buildGuestCommand = Command.make(
           config.out,
         ]);
         if (result.code !== 0)
-          return yield* Effect.fail({ _tag: "BuildError", detail: result.stderr.trim() });
+          return yield* new BuildError({ reason: "compile_failed", detail: result.stderr.trim() });
         return { path: config.out, bytes: statSync(config.out).size };
       }),
     ),

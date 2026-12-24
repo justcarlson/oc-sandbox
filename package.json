@@ -10,7 +10,8 @@
   "type": "module",
   "scripts": {
     "oc-sandbox": "bun run src/cli.ts",
-    "ci": "bun run format:check && bun run lint && bun run typecheck && bun run knip && bun run test && bun run build:smoke && bun run secrets",
+    "ci": "bun run format:check && bun run check:policy && bun run lint && bun run typecheck && bun run knip && bun run test && bun run build:smoke && bun run secrets",
+    "check:policy": "bun scripts/check-policy.ts && bun scripts/check-errors.ts",
     "lint": "oxlint -c .oxlintrc.jsonc --type-aware . --deny-warnings",
     "lint:fix": "oxlint -c .oxlintrc.jsonc --type-aware --fix .",
     "format": "oxfmt .",
@@ -34,6 +35,7 @@
     "@typescript/native-preview": "7.0.0-dev.20260707.2",
     "bun-types": "^1.3.0",
     "knip": "6.55.0",
+    "oxc-parser": "0.161.0",
     "oxfmt": "0.80.0",
     "oxlint": "1.95.0",
     "oxlint-tsgolint": "7.0.2009",

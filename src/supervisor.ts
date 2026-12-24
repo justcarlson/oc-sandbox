@@ -57,7 +57,6 @@ import {
   parseTtl,
   runId,
   sandboxPaths,
-  sha256,
   stateHome,
   stringRecord,
   which,
@@ -70,10 +69,12 @@ export class SupervisorError extends Schema.TaggedError<SupervisorError>()("Supe
 
 /** The sandbox command ended with a non-zero code. */
 export class SandboxExit extends Schema.TaggedError<SandboxExit>()("SandboxExit", {
+  reason: Schema.Literal("nonzero_exit"),
   code: Schema.Number,
 }) {}
 
 class SandboxTimeout extends Schema.TaggedError<SandboxTimeout>()("SandboxTimeout", {
+  reason: Schema.Literal("timeout"),
   after_ms: Schema.Number,
 }) {}
 
@@ -88,7 +89,7 @@ export const findGuestBinary = (): string | undefined => {
   return candidates.find((path): path is string => path !== undefined && existsSync(path));
 };
 
-const policyFromSpec = (spec: SandboxSpec): CapabilityPolicy => ({
+export const policyFromSpec = (spec: SandboxSpec): CapabilityPolicy => ({
   models: [...(spec.llm?.models ?? [])],
   llm_paths: [...(spec.llm?.paths ?? [])],
   egress_domains: [...spec.egress.domains],
@@ -157,7 +158,10 @@ const POLICY_LIST = {
   egress: "egress_domains",
   model: "models",
   tool_mcp: "mcp_tools",
-} as const;
+} as const satisfies Record<
+  Exclude<GrantKind, "mount" | "tool_bin" | "env">,
+  keyof CapabilityPolicy
+>;
 type PolicyKey = (typeof POLICY_LIST)[keyof typeof POLICY_LIST];
 
 const isGrantKind = Schema.is(GrantKindSchema);
@@ -201,7 +205,7 @@ export const up = (options: UpOptions) => {
       slot: options.slot ?? "",
       thread_hash: hash64(options.threadId ?? ""),
       tier,
-      spec_sha256: sha256(JSON.stringify(spec)),
+      spec_sha256: hash64(JSON.stringify(spec)),
       boot_ms: 0,
       peak_rss_bytes: 0,
       grants_allowed_count: 0,
@@ -725,7 +729,12 @@ export const up = (options: UpOptions) => {
                     Effect.sync(stop).pipe(
                       Effect.andThen(Effect.promise(() => child.exited)),
                       Effect.andThen(
-                        Effect.fail(new SandboxTimeout({ after_ms: options.timeoutMs ?? 0 })),
+                        Effect.fail(
+                          new SandboxTimeout({
+                            reason: "timeout",
+                            after_ms: options.timeoutMs ?? 0,
+                          }),
+                        ),
                       ),
                     ),
                 }),
@@ -765,7 +774,7 @@ export const up = (options: UpOptions) => {
           claimOutcome(fields, "killed");
           return { id, run_id: run, code: exitCode() };
         }
-        if (code !== 0) return yield* new SandboxExit({ code });
+        if (code !== 0) return yield* new SandboxExit({ reason: "nonzero_exit", code });
         return { id, run_id: run, code };
       }),
     options.eventsPath === undefined ? {} : { path: options.eventsPath },
