@@ -24,6 +24,7 @@ import {
   isPidAlive,
   isRecord,
   parseJson,
+  parseJsonRecord,
   runtimeHome,
   stateHome,
   which,
@@ -260,10 +261,8 @@ export type ProxyTarget = {
    */
   readonly sandboxPassword?: string;
   /**
-   * Set only for an idle fallback sandbox. It has one scratch workspace, so a `directory` query
-   * parameter or `x-opencode-directory` header T3 sends for some other project is pointed here
-   * instead of failing with `LocationNotFoundError`. A leased sandbox leaves it unset: its
-   * directory routing stays exact.
+   * Route directories in headers, queries and session bodies to the idle sandbox's one workspace.
+   * A leased sandbox leaves this unset so its directory routing stays exact.
    */
   readonly fallbackDirectory?: string;
 };
@@ -388,16 +387,29 @@ export const startSlotProxy = (options: ProxyOptions) => {
       request.method === "GET" || request.method === "HEAD"
         ? undefined
         : await request.arrayBuffer();
+    const rewriteGrants = target.t3Mcp === "allowlist" && SESSION_PATH.test(url.pathname);
+    // T3 moves sessions on resume and fork. Only move takes the directory at the top level.
+    const move = /^\/api\/session\/[^/]+\/move$/.test(url.pathname);
+    const rewriteDirectory =
+      target.fallbackDirectory !== undefined &&
+      request.method === "POST" &&
+      (move ||
+        url.pathname === "/api/session" ||
+        url.pathname === "/api/experimental/session/import");
     if (
       body !== undefined &&
-      target.t3Mcp === "allowlist" &&
-      SESSION_PATH.test(url.pathname) &&
-      /application\/json/i.test(request.headers.get("content-type") ?? "")
+      (rewriteDirectory || rewriteGrants) &&
+      /^application\/json\s*(?:;|$)/i.test(request.headers.get("content-type") ?? "")
     ) {
-      // Not JSON after all: forward it unchanged.
-      const parsed = parseJson(new TextDecoder().decode(body));
-      if (parsed !== undefined)
-        return forward(target, request, path, JSON.stringify(sessionPayload(parsed.value)));
+      const payload = parseJsonRecord(new TextDecoder().decode(body));
+      if (payload === undefined) return forward(target, request, path, body);
+      const location = move ? payload : payload["location"];
+      const hasDirectory =
+        rewriteDirectory && isRecord(location) && typeof location["directory"] === "string";
+      if (hasDirectory) location["directory"] = target.fallbackDirectory;
+      const updated = rewriteGrants ? sessionPayload(payload) : payload;
+      if (hasDirectory || updated !== payload)
+        return forward(target, request, path, JSON.stringify(updated));
     }
     return forward(target, request, path, body);
   };
