@@ -1,5 +1,9 @@
 # oc-sandbox
 
+> **Deprecated:** This project is retired from active fleet use in favor of a dedicated low-trust
+> [pingdotgg/t3os](https://github.com/pingdotgg/t3os) VM. The repository and git history remain
+> intact as an archival reference.
+
 Just-in-time sandboxes for [OpenCode](https://opencode.ai) agents on Linux.
 Each sandbox starts with no network, no host home and no credentials. You
 grant what it needs while it runs (a mount, a port, a domain, a model or an
