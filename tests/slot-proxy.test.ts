@@ -448,11 +448,12 @@ describe("slot proxy", () => {
   it("points an unknown directory at an idle fallback workspace, and leaves a leased one exact", async () => {
     const dir = mkdtempSync(join(tmpdir(), "oc-dir-"));
     const controlSocket = join(dir, "control.sock");
-    // Like OpenCode: any directory other than its workspace is a LocationNotFoundError.
     const workspace = "/home/user/work%20space";
     const sandbox = Bun.serve({
       unix: controlSocket,
       fetch: (request) => {
+        // Create can succeed with the wrong directory. Check what the server would store.
+        if (request.method === "POST") return new Response(request.body);
         const q = new URL(request.url).searchParams;
         const hdr = request.headers.get("x-opencode-directory");
         const reqDir =
@@ -471,6 +472,11 @@ describe("slot proxy", () => {
       target: { ...target, fallbackDirectory: workspace },
     });
     const leased = startSlotProxy({ port: 0, password: "pw", target });
+    const allow = startSlotProxy({
+      port: 0,
+      password: "pw",
+      target: { ...target, fallbackDirectory: workspace, t3Mcp: "allowlist" },
+    });
     const authorization = header("opencode", "pw");
     const elsewhere = "/home/user/elsewhere";
     try {
@@ -486,9 +492,48 @@ describe("slot proxy", () => {
         expect((await ask(idle.port)).status).toBe(200);
         expect((await ask(leased.port)).status).toBe(404);
       }
+
+      const post = async (port: number, path: string, body: string, type = "application/json") => {
+        const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+          method: "POST",
+          headers: { authorization, "content-type": type },
+          body,
+        });
+        return response.text();
+      };
+      const location = { directory: elsewhere };
+      const local = { directory: workspace };
+      const long = `t3-code-${"x".repeat(80)}`;
+      const create = { location, permissions: [{ action: `${long}_*` }] };
+      const transcript = { info: { location }, messages: [], location };
+      for (const [path, input, expected] of [
+        ["/api/session", create, { ...create, location: local }],
+        ["/api/experimental/session/import", transcript, { ...transcript, location: local }],
+        ["/api/session/abc/move", location, local],
+      ] as const) {
+        const body = JSON.stringify(input, null, 2);
+        expect(JSON.parse(await post(idle.port, path, body))).toEqual(expected);
+        expect(await post(leased.port, path, body)).toBe(body);
+      }
+
+      const body = JSON.stringify(create);
+      const allowed = await post(
+        allow.port,
+        "/api/session",
+        body,
+        "application/json; charset=utf-8",
+      );
+      expect(JSON.parse(allowed)).toEqual({
+        location: local,
+        permissions: [{ action: `${serverName(long)}_*` }],
+      });
+      expect(await post(idle.port, "/api/session", body, "text/plain")).toBe(body);
+      expect(await post(idle.port, "/api/session", "{bad")).toBe("{bad");
+      expect(await post(idle.port, "/api/session/abc/prompt", body)).toBe(body);
     } finally {
       void idle.stop();
       void leased.stop();
+      void allow.stop();
       void sandbox.stop(true);
     }
   });
